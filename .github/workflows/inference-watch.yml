@@ -1,0 +1,33 @@
+name: FLOP Testnet inference watch
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check whether the official guide still says Testnet inference is closed (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          txt=$(curl -fsS https://flop.network/llms.txt || true)
+          if [ -z "$txt" ]; then
+            echo "could not read the guide, skipping"
+            exit 0
+          fi
+          if grep -q "there is no Testnet gateway" <<< "$txt"; then
+            echo "still closed"
+          else
+            existing=$(gh issue list --state all --search 'in:title "Testnet inference may be open"' --json number --jq length)
+            if [ "$existing" = "0" ]; then
+              gh issue create --title "Testnet inference may be open" --body "The official guide no longer says there is no Testnet gateway. Come back to Claude and say: inference open. Do not sign or send anything until Claude has read the new docs."
+            fi
+          fi
