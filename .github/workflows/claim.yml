@@ -1,0 +1,114 @@
+name: FLOP Testnet agent claim
+
+on:
+  schedule:
+    - cron: "7 * * * *"
+  workflow_dispatch:
+    inputs:
+      send:
+        description: "false = dry run only, true = send the claim"
+        required: true
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+      wait_minutes:
+        description: "Keep polling the faucet for this many minutes (0 = one try)"
+        required: true
+        default: "0"
+
+permissions:
+  contents: read
+  issues: write
+  actions: read
+
+jobs:
+  claim:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Gate (scheduled runs only)
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          skip=false
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            sent=$(gh issue list --state all --search 'in:title "Testnet claim sent"' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
+            if [ -n "$sent" ] && [ "$(date -u -d "$sent" +%s)" -gt "$(date -u -d '24 hours ago' +%s)" ]; then
+              skip=true
+            fi
+            stopped=$(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq length)
+            if [ "$stopped" != "0" ]; then
+              skip=true
+            fi
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          echo "skip=$skip"
+
+      - uses: actions/setup-node@v4
+        if: steps.gate.outputs.skip != 'true'
+        with:
+          node-version: "22"
+
+      - name: Install official polkadot-js libraries (versions at least 14 days old)
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund --before="$(date -u -d '14 days ago' +%Y-%m-%d)" @polkadot/keyring @polkadot/util @polkadot/util-crypto
+
+      - name: Let one nonce be reused across retries
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          sed -i 's/const nonce = String(Date.now());/const nonce = process.env.NONCE || String(Date.now());/' claim.mjs
+          grep -c 'process.env.NONCE' claim.mjs
+
+      - name: Run claim
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
+          SEND: ${{ github.event_name == 'schedule' && 'true' || inputs.send }}
+          WAIT_MIN: ${{ inputs.wait_minutes || '0' }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            lim=$(curl -fsS -A flop-testnet-agent/1.0 https://faucet.flop.network/limits)
+            next=$(jq -r '.faucet.dailyCap.nextFreeAt // empty' <<< "$lim")
+            if [ -n "$next" ]; then
+              secs=$(( $(date -u -d "$next" +%s) - $(date +%s) ))
+              long=$(gh run list --workflow claim.yml --limit 50 --json createdAt,updatedAt --jq '[.[] | select(((.createdAt|fromdateiso8601) > (now-86400)) and ((.updatedAt|fromdateiso8601) - (.createdAt|fromdateiso8601) > 600))] | length')
+              echo "next free in ${secs}s, long runs in last 24h: ${long:-0}"
+              if [ "$secs" -gt 0 ] && [ "$secs" -le 1200 ] && [ "${long:-0}" = "0" ]; then
+                if [ "$secs" -gt 25 ]; then sleep $((secs - 20)); fi
+                WAIT_MIN=10
+              fi
+            fi
+          fi
+          export NONCE="$(date +%s%3N)"
+          end=$(( $(date +%s) + ${WAIT_MIN:-0} * 60 ))
+          attempt=1
+          while true; do
+            node claim.mjs 2>&1 | tee out.txt
+            code=${PIPESTATUS[0]}
+            if [ "$code" = "0" ]; then break; fi
+            if grep -qE 'agent_spend_missing|report_to_operator' out.txt; then break; fi
+            if [ "$(date +%s)" -lt "$end" ] && grep -qE 'faucet /limits is not ready|^HTTP (429|503)' out.txt; then
+              sleep 15
+              continue
+            fi
+            if grep -qE 'fetch failed|^HTTP 5|is not Testnet|does not match' out.txt; then
+              attempt=$((attempt+1))
+              if [ "$attempt" -le 4 ]; then sleep 90; continue; fi
+            fi
+            break
+          done
+          if [ "$SEND" = "true" ] && grep -q '^HTTP ' out.txt; then
+            if [ "$code" = "0" ]; then
+              gh issue create --title "Testnet claim sent" --body "See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            elif grep -qE 'agent_spend_missing|report_to_operator' out.txt; then
+              gh issue create --title "Testnet claim stopped" --body "The faucet asked not to retry. Details: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID . Close this issue to let the agent try again."
+            fi
+          fi
+          exit 0
