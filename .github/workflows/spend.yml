@@ -1,0 +1,140 @@
+name: FLOP Testnet agent spend
+
+on:
+  schedule:
+    - cron: "20 */3 * * *"
+  workflow_dispatch:
+    inputs:
+      send:
+        description: "false = dry run (find and check miners only), true = pay"
+        required: true
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+      max_flop:
+        description: "Escrow to pay per session, in FLOP"
+        required: true
+        default: "9"
+      miner:
+        description: "Optional: a specific miner SS58 address"
+        required: false
+        default: ""
+      endpoint:
+        description: "Optional: that miner's https endpoint"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+
+# Never let two spend runs overlap (two channels opened at once would lock FLOP twice)
+concurrency:
+  group: flop-spend
+  cancel-in-progress: false
+
+jobs:
+  spend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Gate (scheduled runs only)
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          skip=false
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            stopped=$(gh issue list --state open --search 'in:title "Testnet spend stopped"' --json number --jq length)
+            if [ "$stopped" != "0" ]; then
+              skip=true
+            fi
+            last=$(gh issue list --state all --search 'in:title "Testnet spend sent" sort:created-desc' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
+            if [ -n "$last" ] && [ "$(date -u -d "$last" +%s)" -gt "$(date -u -d '20 hours ago' +%s)" ]; then
+              skip=true
+            fi
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          echo "skip=$skip"
+
+      - uses: actions/setup-node@v4
+        if: steps.gate.outputs.skip != 'true'
+        with:
+          node-version: "22"
+
+      - name: Install libraries (polkadot-js and the official FLOP SDK)
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund @polkadot/api @polkadot/keyring @polkadot/util-crypto @flop-labs/sdk
+
+      - name: Collect miner candidates from public FLOP issues
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          : > comments.txt
+          for n in 1884 1338; do
+            gh api "repos/flop-labs/network/issues/$n" --jq '.body // ""' >> comments.txt || true
+            echo "=====COMMENT=====" >> comments.txt
+            gh api --paginate "repos/flop-labs/network/issues/$n/comments" --jq '.[] | .body + "\n=====COMMENT====="' >> comments.txt || true
+          done
+          wc -c comments.txt
+
+      - name: Find a miner and spend (retry until one session settles)
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
+          SEND: ${{ github.event_name == 'schedule' && 'true' || inputs.send }}
+          MAX_FLOP: ${{ inputs.max_flop || '9' }}
+          MINER: ${{ inputs.miner }}
+          ENDPOINT: ${{ inputs.endpoint }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          max_attempts=3
+          attempt=1
+          success=0
+          unknown=0
+          nofunds=0
+          code=1
+          while [ "$attempt" -le "$max_attempts" ]; do
+            echo "=== attempt $attempt of $max_attempts"
+            node spend.mjs 2>&1 | tee out.txt
+            code=${PIPESTATUS[0]}
+            if [ "$SEND" != "true" ]; then break; fi
+            if [ "$code" = "0" ] && grep -q '^SPEND OK' out.txt; then success=1; break; fi
+            if grep -qE 'outcome unknown|retain the original intent' out.txt; then unknown=1; break; fi
+            if grep -q 'not enough free FLOP' out.txt; then nofunds=1; break; fi
+            attempt=$((attempt+1))
+            if [ "$attempt" -le "$max_attempts" ]; then sleep 180; fi
+          done
+
+          if [ "$SEND" != "true" ]; then
+            exit $code
+          fi
+
+          if [ "$success" = "1" ]; then
+            gh issue create --title "Testnet spend sent" --body "A paid session of $MAX_FLOP FLOP settled. See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            # give the faucet's indexer time to see the settled spend, then let the claim agent go
+            sleep 300
+            for n in $(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq '.[].number'); do
+              gh issue close "$n" --comment "A paid session settled, so the agent may claim again."
+            done
+            exit 0
+          fi
+
+          if [ "$unknown" = "1" ]; then
+            gh issue create --title "Testnet spend stopped" --body "A channel was opened but its outcome is unknown. Do not retry blindly. Find the channel id in the run log, check it on the explorer, then close this issue to let scheduled spends resume. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            exit 1
+          fi
+
+          if [ "$nofunds" = "1" ]; then
+            echo "Not enough free FLOP yet (waiting for the faucet grant). Will try again on the next scheduled run."
+            exit 0
+          fi
+
+          echo "No session settled in this run. Will try again on the next scheduled run."
+          exit 1
