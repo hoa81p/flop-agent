@@ -1,0 +1,40 @@
+name: FLOP Testnet recover channel
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel_id:
+        description: "Channel id (64 hex characters, with or without 0x)"
+        required: true
+      send:
+        description: "false = only read the channel state, true = send the recovery call"
+        required: true
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+
+permissions:
+  contents: read
+
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install polkadot-js libraries
+        run: |
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund @polkadot/api @polkadot/keyring @polkadot/util-crypto
+
+      - name: Recover
+        env:
+          AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
+          CHANNEL_ID: ${{ inputs.channel_id }}
+          SEND: ${{ inputs.send }}
+        run: node recover.mjs
