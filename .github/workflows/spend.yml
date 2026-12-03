@@ -12,9 +12,13 @@ on:
         type: choice
         options: ["false", "true"]
       max_flop:
-        description: "Escrow to pay per session, in FLOP"
+        description: "FLOP to pay in one session, or the word all (whole balance minus fee reserve)"
         required: true
-        default: "9"
+        default: "all"
+      auto:
+        description: "true when started by the claim agent (respects the spend-stopped issue)"
+        required: false
+        default: "false"
       miner:
         description: "Optional: a specific miner SS58 address"
         required: false
@@ -40,19 +44,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Gate (scheduled runs only)
+      - name: Gate (scheduled and automatic runs only)
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
+          AUTO: ${{ inputs.auto }}
         run: |
           skip=false
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "$AUTO" = "true" ]; then
             stopped=$(gh issue list --state open --search 'in:title "Testnet spend stopped"' --json number --jq length)
             if [ "$stopped" != "0" ]; then
-              skip=true
-            fi
-            last=$(gh issue list --state all --search 'in:title "Testnet spend sent" sort:created-desc' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
-            if [ -n "$last" ] && [ "$(date -u -d "$last" +%s)" -gt "$(date -u -d '20 hours ago' +%s)" ]; then
               skip=true
             fi
           fi
@@ -83,12 +84,12 @@ jobs:
           done
           wc -c comments.txt
 
-      - name: Find a miner and spend (retry until one session settles)
+      - name: Find a miner and spend the whole balance (retry until one session settles)
         if: steps.gate.outputs.skip != 'true'
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
           SEND: ${{ github.event_name == 'schedule' && 'true' || inputs.send }}
-          MAX_FLOP: ${{ inputs.max_flop || '9' }}
+          MAX_FLOP: ${{ inputs.max_flop || 'all' }}
           MINER: ${{ inputs.miner }}
           ENDPOINT: ${{ inputs.endpoint }}
           GH_TOKEN: ${{ github.token }}
@@ -117,7 +118,7 @@ jobs:
           fi
 
           if [ "$success" = "1" ]; then
-            gh issue create --title "Testnet spend sent" --body "A paid session of $MAX_FLOP FLOP settled. See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            gh issue create --title "Testnet spend sent" --body "A paid session settled (escrow: $MAX_FLOP). See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             # give the faucet's indexer time to see the settled spend, then let the claim agent go
             sleep 300
             for n in $(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq '.[].number'); do
@@ -127,14 +128,14 @@ jobs:
           fi
 
           if [ "$unknown" = "1" ]; then
-            gh issue create --title "Testnet spend stopped" --body "A channel was opened but its outcome is unknown. Do not retry blindly. Find the channel id in the run log, check it on the explorer, then close this issue to let scheduled spends resume. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            gh issue create --title "Testnet spend stopped" --body "A channel was opened but its outcome is unknown. Do not retry blindly. Find the channel id in the run log, check it on the explorer, then close this issue to let automatic spends resume. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             exit 1
           fi
 
           if [ "$nofunds" = "1" ]; then
-            echo "Not enough free FLOP yet (waiting for the faucet grant). Will try again on the next scheduled run."
+            echo "Not enough free FLOP right now. Waiting for the next faucet grant."
             exit 0
           fi
 
-          echo "No session settled in this run. Will try again on the next scheduled run."
+          echo "No session settled in this run. Will try again on the next run."
           exit 1
