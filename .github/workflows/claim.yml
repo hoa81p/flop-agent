@@ -2,7 +2,7 @@ name: FLOP Testnet agent claim
 
 on:
   schedule:
-    - cron: "7 */2 * * *"
+    - cron: "7 */6 * * *"
   workflow_dispatch:
     inputs:
       send:
@@ -15,6 +15,10 @@ on:
         description: "Keep polling the faucet for this many minutes (0 = one try)"
         required: true
         default: "0"
+      auto:
+        description: "true when started by a timer (applies the 23-hour rest and the stopped-issue rule)"
+        required: false
+        default: "false"
 
 permissions:
   contents: read
@@ -44,13 +48,14 @@ jobs:
             done
           fi
 
-      - name: Gate (scheduled runs only)
+      - name: Gate (scheduled and timer runs only)
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
+          AUTO: ${{ inputs.auto }}
         run: |
           skip=false
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "$AUTO" = "true" ]; then
             sent=$(gh issue list --state all --search 'in:title "Testnet claim sent"' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
             if [ -n "$sent" ] && [ "$(date -u -d "$sent" +%s)" -gt "$(date -u -d '23 hours ago' +%s)" ]; then
               skip=true
@@ -84,12 +89,13 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
-          SEND: ${{ github.event_name == 'schedule' && 'true' || inputs.send }}
+          AUTO: ${{ inputs.auto }}
+          SEND: ${{ (github.event_name == 'schedule' || inputs.auto == 'true') && 'true' || inputs.send }}
           WAIT_MIN: ${{ inputs.wait_minutes || '0' }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "$AUTO" = "true" ]; then
             lim=$(curl -fsS -A flop-testnet-agent/1.0 https://faucet.flop.network/limits)
             next=$(jq -r '.faucet.dailyCap.nextFreeAt // empty' <<< "$lim")
             if [ -n "$next" ]; then
