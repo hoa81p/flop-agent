@@ -1,5 +1,5 @@
-// FLOP Testnet agent: pay one independent miner for a small inference session.
-// Follows the field guide in flop-labs/network issue #2103 (direct "force" session).
+// FLOP Testnet agent: pay one independent miner for an inference session.
+// MAX_FLOP=all spends the whole free balance minus a fee reserve in one session.
 import { readFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { Keyring } from "@polkadot/keyring";
@@ -12,6 +12,7 @@ const RPC_HTTP = "https://testnet.flop.network/";
 const RPC_WS = "wss://testnet.flop.network";
 const EXPLORER = "https://testnet.flopscan.io/api/miners/";
 const SEND = process.env.SEND === "true";
+const ALL = (process.env.MAX_FLOP || "").trim().toLowerCase() === "all";
 const SS58 = /\b5[1-9A-HJ-NP-Za-km-z]{46,47}\b/g;
 const SKIP_HOSTS = /(^|\.)(github\.com|githubusercontent\.com|flop\.network|flop\.finance|flopscan\.io|polkadot\.js\.org|x\.com|twitter\.com|discord\.com|t\.me)$/;
 const RESERVE = 50_000_000_000_000_000n; // keep 0.05 FLOP free for fees
@@ -20,11 +21,29 @@ const SESSION_TIMEOUT_MS = 28 * 60 * 1000; // give up on one paid session after 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const stop = (m) => { console.error("STOP: " + m); process.exit(1); };
 const hex = (u8) => Buffer.from(u8).toString("hex");
+const fmt = (w) => (Number(w / 10_000_000_000_000n) / 100000).toFixed(5);
 
 function parseFlop(s) {
-  if (!/^\d+(\.\d{1,18})?$/.test(s)) stop("MAX_FLOP is not a valid amount");
+  if (!/^\d+(\.\d{1,18})?$/.test(s)) stop("an amount setting is not a valid number");
   const [a, b = ""] = s.split(".");
   return BigInt(a + b.padEnd(18, "0"));
+}
+
+async function connect() {
+  const provider = new WsProvider(RPC_WS, 2500, {}, 20000);
+  let timer;
+  try {
+    return await Promise.race([
+      ApiPromise.create({ provider }),
+      new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("websocket connect timeout")), 60000); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function freeOf(api, address) {
+  return (await api.query.system.account(address)).data.free.toBigInt();
 }
 
 async function http(url, body, ms = 8000, maxLen = 16384) {
@@ -124,7 +143,7 @@ async function main() {
   const pair = new Keyring({ type: "sr25519", ss58Format: 42 }).addFromMnemonic(phrase);
   console.log("Wallet address:", pair.address);
 
-  const escrow = parseFlop(process.env.MAX_FLOP || "0.005");
+  const minSpend = parseFlop(process.env.MIN_FLOP || "0.5");
 
   let g;
   for (let k = 0; k < 4; k++) {
@@ -135,6 +154,21 @@ async function main() {
   }
   if (!g.json?.result) stop("RPC did not answer the genesis check; try again later (nothing was paid)");
   if (g.json.result !== GENESIS) stop("RPC block 0 does not match the Testnet genesis");
+
+  let api = null;
+  let escrow;
+  if (ALL) {
+    api = await connect();
+    if (api.genesisHash.toHex() !== GENESIS) stop("connected chain is not Testnet");
+    const free0 = await freeOf(api, pair.address);
+    const spendable = free0 > RESERVE ? free0 - RESERVE : 0n;
+    console.log(`free FLOP: ${fmt(free0)}`);
+    if (spendable < minSpend) stop(`not enough free FLOP to spend (need at least ${fmt(minSpend)} above the fee reserve)`);
+    escrow = spendable;
+    console.log(`all-in mode: escrow would be ${fmt(escrow)} FLOP`);
+  } else {
+    escrow = parseFlop(process.env.MAX_FLOP || "0.005");
+  }
 
   let list;
   const om = (process.env.MINER || "").trim();
@@ -161,19 +195,29 @@ async function main() {
 
   if (!SEND) {
     console.log("DRY RUN: nothing was paid.");
-    return;
+    if (api) await api.disconnect();
+    process.exit(0);
   }
 
-  const api = await ApiPromise.create({ provider: new WsProvider(RPC_WS) });
-  if (api.genesisHash.toHex() !== GENESIS) stop("connected chain is not Testnet");
+  if (!api) {
+    api = await connect();
+    if (api.genesisHash.toHex() !== GENESIS) stop("connected chain is not Testnet");
+  }
   const spec = api.runtimeVersion.specVersion.toNumber();
   const supported = sdk.SUPPORTED_SPEC_VERSIONS;
   if (supported && ![...supported].map(Number).includes(spec)) stop(`SDK does not support runtime ${spec}`);
-  const free = (await api.query.system.account(pair.address)).data.free.toBigInt();
-  if (free < escrow + RESERVE) stop("not enough free FLOP for the escrow and fees");
 
   for (const c of list.slice(0, 3)) {
-    console.log(`paying ${c.miner.slice(0, 8)}... at ${new URL(c.endpoint).hostname} (model ${c.slug})`);
+    // re-read the balance for every miner, because a failed try may still hold funds for a while
+    const free = await freeOf(api, pair.address);
+    let esc = escrow;
+    if (ALL) {
+      esc = free > RESERVE ? free - RESERVE : 0n;
+      if (esc < minSpend) stop("not enough free FLOP left to try another miner; will retry later");
+    } else if (free < esc + RESERVE) {
+      stop("not enough free FLOP for the escrow and fees");
+    }
+    console.log(`paying ${c.miner.slice(0, 8)}... at ${new URL(c.endpoint).hostname} (model ${c.slug}) escrow ${fmt(esc)} FLOP`);
     let preparedId = null;
     try {
       const chat = {
@@ -194,7 +238,7 @@ async function main() {
           endpoint: c.endpoint,
           model: c.slug,
           chat,
-          maxFlop: escrow,
+          maxFlop: esc,
           via: "force",
           maxDurationSeconds: 1200,
           onPrepared: async (intent) => { preparedId = hex(intent.channelId); console.log("channel prepared:", preparedId); },
@@ -205,6 +249,7 @@ async function main() {
       clearTimeout(timer.id);
       console.log("SPEND OK");
       console.log("miner:", c.miner);
+      console.log("spent FLOP:", fmt(esc));
       console.log("channel:", hex(result.channelId));
       console.log("settleTx:", String(result.settleTx || ""));
       console.log("reply:", String(result.reply || "").slice(0, 120).replace(/\s+/g, " "));
