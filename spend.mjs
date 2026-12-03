@@ -15,7 +15,7 @@ const SEND = process.env.SEND === "true";
 const ALL = (process.env.MAX_FLOP || "").trim().toLowerCase() === "all";
 const SS58 = /\b5[1-9A-HJ-NP-Za-km-z]{46,47}\b/g;
 const SKIP_HOSTS = /(^|\.)(github\.com|githubusercontent\.com|flop\.network|flop\.finance|flopscan\.io|polkadot\.js\.org|x\.com|twitter\.com|discord\.com|t\.me)$/;
-const RESERVE = 50_000_000_000_000_000n; // keep 0.05 FLOP free for fees
+const RESERVE = 500_000_000_000_000_000n; // keep 0.5 FLOP free for fees and refund calls
 const SESSION_TIMEOUT_MS = 28 * 60 * 1000; // give up on one paid session after 28 minutes
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -260,6 +260,7 @@ async function main() {
       console.log("session failed:", msg);
       if (msg === "session timeout") stop(`open outcome unknown; session timed out${preparedId ? " (channel " + preparedId + ")" : " before a channel was prepared"}; not retrying. Check the explorer before running again.`);
       if (/outcome unknown/i.test(msg)) stop("open outcome unknown; not retrying. Keep the channel id printed above.");
+      if (/recovery failed/i.test(msg)) stop(`open outcome unknown; on-chain recovery failed${preparedId ? " (channel " + preparedId + ")" : ""}; escrow may still be locked. Run the recover workflow with this channel id before spending again.`);
       await sleep(5000);
     }
   }
