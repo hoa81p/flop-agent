@@ -70,6 +70,8 @@ jobs:
           SEND: ${{ inputs.send || vars.SEND || 'false' }}
           MAX_FLOP: all
           MAX_SESSIONS: "3"
+          RESERVE_FLOP: ${{ vars.RESERVE_FLOP }}   # để trống = 0.5
+          MIN_FLOP: ${{ vars.MIN_FLOP }}           # để trống = 0.5
           MINER: ${{ vars.MINER }}
           ENDPOINT: ${{ vars.ENDPOINT }}
         run: node spend.mjs
