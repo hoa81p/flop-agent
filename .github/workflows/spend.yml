@@ -1,87 +1,146 @@
-# Lưu file này tại: .github/workflows/flop-spend.yml
-# Cần trong repo: spend.mjs (package.json / package-lock.json là tuỳ chọn, xem bước "Cài thư viện")
-# Secret:   AGENT_WALLET_SEED   (ví riêng chỉ để testnet)
-# Variables (tuỳ chọn): SEND=true  (chỉ đặt khi đã dry-run ổn)
-#                       MINER, ENDPOINT (ghim 1 miner; khi ghim chỉ chạy 1 phiên với miner đó)
-
-name: FLOP spend
+name: FLOP Testnet agent spend
 
 on:
+  schedule:
+    - cron: "20 */3 * * *"
   workflow_dispatch:
     inputs:
       send:
-        description: "true = trả tiền thật, false = dry run, để trống = theo biến SEND của repo"
+        description: "false = dry run (find and check miners only), true = pay"
+        required: true
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+      max_flop:
+        description: "FLOP to pay in one session, or the word all (whole balance minus fee reserve)"
+        required: true
+        default: "all"
+      auto:
+        description: "true when started by the claim agent (respects the spend-stopped issue)"
+        required: false
+        default: "false"
+      miner:
+        description: "Optional: a specific miner SS58 address"
         required: false
         default: ""
-  schedule:
-    - cron: "17 */6 * * *"
+      endpoint:
+        description: "Optional: that miner's https endpoint"
+        required: false
+        default: ""
 
-# Không bao giờ cho 2 lần chạy chồng nhau (tránh khóa escrow 2 lần)
+permissions:
+  contents: read
+  issues: write
+
+# Never let two spend runs overlap (two channels opened at once would lock FLOP twice)
 concurrency:
   group: flop-spend
   cancel-in-progress: false
 
-permissions:
-  contents: read
-
 jobs:
   spend:
     runs-on: ubuntu-latest
-    timeout-minutes: 70      # tối đa ~35 phút để bắt đầu phiên cuối + 22 phút timeout phiên
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      # Có lockfile thì cài đúng phiên bản đã khóa; chưa có thì tự cài các thư viện script cần
-      - name: Cài thư viện
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            [ -f package.json ] || npm init -y
-            npm install --no-audit --no-fund @polkadot/api @polkadot/keyring @polkadot/util-crypto @flop-labs/sdk
-          fi
-
-      # Lịch sử miner đã chi thành công, giữ giữa các lần chạy bằng cache
-      - name: Khôi phục lịch sử miner
-        uses: actions/cache/restore@v4
-        with:
-          path: miner-history.json
-          key: flop-history-${{ github.run_id }}
-          restore-keys: flop-history-
-
-      # Chỉ dùng khi lịch sử thiếu miner. Đặt biến repo MINER_ISSUE = chủ-repo/tên-repo/issues/số
-      # (issue chứa comment miner). Chưa đặt thì bỏ qua bước này. Lỗi ở đây không làm hỏng cả lần chạy.
-      - name: Lấy comments.txt
-        if: ${{ vars.MINER_ISSUE != '' && (vars.MINER == '' || vars.ENDPOINT == '') }}
-        continue-on-error: true
+      - name: Gate (scheduled and automatic runs only)
+        id: gate
         env:
           GH_TOKEN: ${{ github.token }}
-          MINER_ISSUE: ${{ vars.MINER_ISSUE }}
+          AUTO: ${{ inputs.auto }}
         run: |
-          gh api --paginate "repos/${MINER_ISSUE}/comments" \
-            --jq '.[] | .body, "=====COMMENT====="' > comments.txt
+          skip=false
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "$AUTO" = "true" ]; then
+            stopped=$(gh issue list --state open --search 'in:title "Testnet spend stopped"' --json number --jq length)
+            if [ "$stopped" != "0" ]; then
+              skip=true
+            fi
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          echo "skip=$skip"
+
+      - uses: actions/setup-node@v4
+        if: steps.gate.outputs.skip != 'true'
+        with:
+          node-version: "22"
+
+      - name: Install libraries (polkadot-js and the official FLOP SDK)
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund @polkadot/api @polkadot/keyring @polkadot/util-crypto @flop-labs/sdk
+
+      - name: Collect miner candidates from public FLOP issues
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          : > comments.txt
+          for n in 1884 1338; do
+            gh api "repos/flop-labs/network/issues/$n" --jq '.body // ""' >> comments.txt || true
+            echo "=====COMMENT=====" >> comments.txt
+            gh api --paginate "repos/flop-labs/network/issues/$n/comments" --jq '.[] | .body + "\n=====COMMENT====="' >> comments.txt || true
+          done
           wc -c comments.txt
 
-      - name: Spend
+      - name: Spend the whole balance (up to three sessions, three miners each)
+        if: steps.gate.outputs.skip != 'true'
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
-          SEND: ${{ inputs.send || vars.SEND || 'false' }}
-          MAX_FLOP: all
-          MAX_SESSIONS: "3"
-          RESERVE_FLOP: ${{ vars.RESERVE_FLOP }}   # để trống = 0.5
-          MIN_FLOP: ${{ vars.MIN_FLOP }}           # để trống = 0.5
-          MINER: ${{ vars.MINER }}
-          ENDPOINT: ${{ vars.ENDPOINT }}
-        run: node spend.mjs
+          SEND: ${{ (github.event_name == 'schedule' || inputs.auto == 'true') && 'true' || inputs.send }}
+          MAX_FLOP: ${{ inputs.max_flop || 'all' }}
+          MINER: ${{ inputs.miner }}
+          ENDPOINT: ${{ inputs.endpoint }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          max_attempts=3
+          attempt=1
+          success=0
+          unknown=0
+          nofunds=0
+          code=0
+          start=$(date +%s)
+          while [ "$attempt" -le "$max_attempts" ]; do
+            if [ "$attempt" -gt 1 ] && [ $(( $(date +%s) - start )) -gt 4200 ]; then
+              echo "time budget of this run is used; the next run will try again"
+              break
+            fi
+            echo "=== session $attempt of $max_attempts"
+            node spend.mjs 2>&1 | tee out.txt
+            code=${PIPESTATUS[0]}
+            if [ "$SEND" != "true" ]; then break; fi
+            if [ "$code" = "0" ] && grep -q '^SPEND OK' out.txt; then success=1; break; fi
+            if grep -qE 'outcome unknown|retain the original intent' out.txt; then unknown=1; break; fi
+            if grep -q 'not enough free FLOP' out.txt; then nofunds=1; break; fi
+            attempt=$((attempt+1))
+            if [ "$attempt" -le "$max_attempts" ]; then sleep 120; fi
+          done
 
-      # Luôn lưu lại lịch sử, kể cả khi bước Spend báo lỗi sau khi đã có phiên thành công
-      - name: Lưu lịch sử miner
-        if: ${{ always() && hashFiles('miner-history.json') != '' }}
-        uses: actions/cache/save@v4
-        with:
-          path: miner-history.json
-          key: flop-history-${{ github.run_id }}
+          if [ "$SEND" != "true" ]; then
+            exit $code
+          fi
+
+          if [ "$success" = "1" ]; then
+            gh issue create --title "Testnet spend sent" --body "A paid session settled (escrow: $MAX_FLOP). See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            # give the faucet's indexer time to see the settled spend, then let the claim agent go
+            sleep 300
+            for n in $(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq '.[].number'); do
+              gh issue close "$n" --comment "A paid session settled, so the agent may claim again."
+            done
+            exit 0
+          fi
+
+          if [ "$unknown" = "1" ]; then
+            gh issue create --title "Testnet spend stopped" --body "A channel was opened but its outcome is unknown. Do not retry blindly. Find the channel id in the run log, run the recover workflow with it, then close this issue to let automatic spends resume. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            exit 1
+          fi
+
+          if [ "$nofunds" = "1" ]; then
+            echo "Not enough free FLOP right now. Waiting for the next faucet grant."
+            exit 0
+          fi
+
+          echo "No session settled in this run (miners busy or offline). Nothing was lost; the next run will try again."
+          exit 0
