@@ -33,7 +33,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       # Có lockfile thì cài đúng phiên bản đã khóa; chưa có thì tự cài các thư viện script cần
       - name: Cài thư viện
@@ -53,15 +53,16 @@ jobs:
           key: flop-history-${{ github.run_id }}
           restore-keys: flop-history-
 
-      # Chỉ dùng khi lịch sử thiếu miner. Sửa OWNER/REPO/NUMBER cho đúng issue chứa comment miner.
-      # Lỗi ở bước này không làm hỏng cả lần chạy.
+      # Chỉ dùng khi lịch sử thiếu miner. Đặt biến repo MINER_ISSUE = chủ-repo/tên-repo/issues/số
+      # (issue chứa comment miner). Chưa đặt thì bỏ qua bước này. Lỗi ở đây không làm hỏng cả lần chạy.
       - name: Lấy comments.txt
-        if: ${{ vars.MINER == '' || vars.ENDPOINT == '' }}
+        if: ${{ vars.MINER_ISSUE != '' && (vars.MINER == '' || vars.ENDPOINT == '') }}
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          MINER_ISSUE: ${{ vars.MINER_ISSUE }}
         run: |
-          gh api --paginate "repos/OWNER/REPO/issues/NUMBER/comments" \
+          gh api --paginate "repos/${MINER_ISSUE}/comments" \
             --jq '.[] | .body, "=====COMMENT====="' > comments.txt
           wc -c comments.txt
 
@@ -79,7 +80,7 @@ jobs:
 
       # Luôn lưu lại lịch sử, kể cả khi bước Spend báo lỗi sau khi đã có phiên thành công
       - name: Lưu lịch sử miner
-        if: always()
+        if: ${{ always() && hashFiles('miner-history.json') != '' }}
         uses: actions/cache/save@v4
         with:
           path: miner-history.json
