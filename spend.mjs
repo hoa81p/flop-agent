@@ -1,6 +1,9 @@
-// FLOP Testnet agent: pay one independent miner for an inference session.
-// MAX_FLOP=all spends the whole free balance minus a fee reserve in one session.
-import { readFileSync } from "node:fs";
+// FLOP Testnet agent: pay independent miners for inference sessions.
+// MAX_FLOP=all : every session escrows the whole free balance minus a 0.5 FLOP reserve (fees + refund calls).
+// Up to MAX_SESSIONS (default 3) settled sessions per run, one miner each.
+// Miners come first from THIS wallet's own most recent successful sessions (miner-history.json).
+// Public comments + explorer are only used when those miners are missing or fail.
+import { readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady, mnemonicValidate } from "@polkadot/util-crypto";
@@ -14,12 +17,19 @@ const EXPLORER = "https://testnet.flopscan.io/api/miners/";
 const SEND = process.env.SEND === "true";
 const ALL = (process.env.MAX_FLOP || "").trim().toLowerCase() === "all";
 const SS58 = /\b5[1-9A-HJ-NP-Za-km-z]{46,47}\b/g;
+const SS58_EXACT = /^5[1-9A-HJ-NP-Za-km-z]{46,47}$/;
 const SKIP_HOSTS = /(^|\.)(github\.com|githubusercontent\.com|flop\.network|flop\.finance|flopscan\.io|polkadot\.js\.org|x\.com|twitter\.com|discord\.com|t\.me)$/;
-const RESERVE = 500_000_000_000_000_000n; // keep 0.5 FLOP free for fees and refund calls
-const SESSION_TIMEOUT_MS = 28 * 60 * 1000; // give up on one paid session after 28 minutes
+const RESERVE = 500_000_000_000_000_000n; // 0.5 FLOP always stays free for fees and refund calls
+const T_START = Date.now();
+const SESSION_TIMEOUT_MS = 22 * 60 * 1000; // a bit above maxDurationSeconds (20 min)
+const NEW_SESSION_DEADLINE_MS = 35 * 60 * 1000; // do not start another session after this
+const HISTORY_FILE = process.env.HISTORY_FILE || "miner-history.json";
+const HISTORY_KEEP = 20; // entries kept in the history file
+const HISTORY_LOOK = 8; // most recent distinct miners checked for being alive
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const stop = (m) => { console.error("STOP: " + m); process.exit(1); };
+const short = (e, n = 300) => String(e && e.message ? e.message : e).slice(0, n);
 const hex = (u8) => Buffer.from(u8).toString("hex");
 const fmt = (w) => (Number(w / 10_000_000_000_000n) / 100000).toFixed(5);
 
@@ -40,6 +50,12 @@ async function connect() {
   } finally {
     clearTimeout(timer);
   }
+}
+
+function assertTestnet(api) {
+  if (api.genesisHash.toHex() !== GENESIS) stop("connected chain is not Testnet");
+  const dec = api.registry.chainDecimals?.[0];
+  if (dec !== 18) console.log(`WARNING: chain reports ${dec} decimals, this script assumes 18`);
 }
 
 async function freeOf(api, address) {
@@ -82,6 +98,38 @@ function safeOrigin(u) {
   return x.origin;
 }
 
+// ---------- own history: miners this wallet already settled with ----------
+function loadHistory() {
+  try {
+    const arr = JSON.parse(readFileSync(HISTORY_FILE, "utf8"));
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .map((h) => ({
+        miner: String(h?.miner || ""),
+        endpoint: safeOrigin(String(h?.endpoint || "")),
+        lastOk: Number(h?.lastOk) || 0,
+        count: Number(h?.count) || 1,
+      }))
+      .filter((h) => SS58_EXACT.test(h.miner) && h.endpoint)
+      .sort((a, b) => b.lastOk - a.lastOk);
+  } catch {
+    return [];
+  }
+}
+
+function recordSuccess(c) {
+  const old = loadHistory();
+  const prev = old.find((h) => h.miner === c.miner && h.endpoint === c.endpoint);
+  const rest = old.filter((h) => h !== prev);
+  rest.unshift({ miner: c.miner, endpoint: c.endpoint, lastOk: Date.now(), count: (prev?.count || 0) + 1 });
+  try {
+    writeFileSync(HISTORY_FILE, JSON.stringify(rest.slice(0, HISTORY_KEEP), null, 2));
+  } catch (e) {
+    console.log("could not save history:", short(e, 100));
+  }
+}
+
+// ---------- discovery outside (public comments + explorer) ----------
 function discover() {
   const raw = readFileSync("comments.txt", "utf8");
   const pairs = new Map();
@@ -135,6 +183,26 @@ async function proof(c) {
   return { ...c, slug };
 }
 
+// a history miner is usable if the explorer does not flag it and it still answers info-proof
+async function checkHistory(h) {
+  const r = await http(EXPLORER + h.miner, null, 8000, 600000);
+  if (r.json && (r.json.isActive === false || r.json.blacklisted === true)) return null;
+  const p = await proof({ miner: h.miner, endpoint: h.endpoint, paid: h.count, minEscrow: 0n });
+  return p ? { ...p, from: "history" } : null;
+}
+
+async function loadHistoryList() {
+  const seenMiners = new Set();
+  const top = [];
+  for (const h of loadHistory()) {
+    if (seenMiners.has(h.miner)) continue;
+    seenMiners.add(h.miner);
+    top.push(h);
+    if (top.length >= HISTORY_LOOK) break;
+  }
+  return (await pool(top, 4, checkHistory)).filter(Boolean); // keeps recency order
+}
+
 async function main() {
   const phrase = (process.env.AGENT_WALLET_SEED || "").trim().split(/\s+/).join(" ");
   if (!phrase) stop("AGENT_WALLET_SEED is not set");
@@ -144,6 +212,15 @@ async function main() {
   console.log("Wallet address:", pair.address);
 
   const minSpend = parseFlop(process.env.MIN_FLOP || "0.5");
+  const capEnv = (process.env.MAX_SESSION_FLOP || "").trim(); // optional safety cap per session, empty = no cap
+  const cap = capEnv ? parseFlop(capEnv) : 0n;
+  const maxSessions = Math.max(1, Number(process.env.MAX_SESSIONS || "3") || 1);
+  const maxAttempts = Math.max(maxSessions, Number(process.env.MAX_ATTEMPTS || "5") || maxSessions);
+  const spendableOf = (free) => {
+    let s = free > RESERVE ? free - RESERVE : 0n;
+    if (cap > 0n && s > cap) s = cap;
+    return s;
+  };
 
   let g;
   for (let k = 0; k < 4; k++) {
@@ -159,39 +236,60 @@ async function main() {
   let escrow;
   if (ALL) {
     api = await connect();
-    if (api.genesisHash.toHex() !== GENESIS) stop("connected chain is not Testnet");
+    assertTestnet(api);
     const free0 = await freeOf(api, pair.address);
-    const spendable = free0 > RESERVE ? free0 - RESERVE : 0n;
+    escrow = spendableOf(free0);
     console.log(`free FLOP: ${fmt(free0)}`);
-    if (spendable < minSpend) stop(`not enough free FLOP to spend (need at least ${fmt(minSpend)} above the fee reserve)`);
-    escrow = spendable;
-    console.log(`all-in mode: escrow would be ${fmt(escrow)} FLOP`);
+    if (escrow < minSpend) stop(`not enough free FLOP to spend (need at least ${fmt(minSpend)} above the ${fmt(RESERVE)} FLOP reserve)`);
+    console.log(`all-in mode: each session escrows everything above the ${fmt(RESERVE)} FLOP reserve (now ${fmt(escrow)} FLOP), up to ${maxSessions} sessions`);
   } else {
     escrow = parseFlop(process.env.MAX_FLOP || "0.005");
   }
 
-  let list;
+  // ----- build the miner queue: own history first, outside only when needed -----
+  let queue = [];
+  let outsideLoaded = false;
+  const seen = new Set(); // miners already queued or tried
+
+  const loadOutside = async () => {
+    outsideLoaded = true;
+    const esc = ALL ? spendableOf(await freeOf(api, pair.address)) : escrow;
+    let found;
+    try {
+      found = discover();
+    } catch (e) {
+      console.log("public comments not available:", short(e, 120));
+      return [];
+    }
+    console.log("candidate pairs found in public issues:", found.length);
+    const ranked = (await pool(found, 6, rank)).filter(Boolean)
+      .filter((c) => !seen.has(c.miner) && c.minEscrow <= esc)
+      .sort((a, b) => b.paid - a.paid)
+      .slice(0, 20);
+    console.log("recently settled on the explorer:", ranked.length);
+    const ok = (await pool(ranked, 4, proof)).filter(Boolean).map((c) => ({ ...c, from: "outside" }));
+    ok.forEach((c) => seen.add(c.miner));
+    return ok;
+  };
+
   const om = (process.env.MINER || "").trim();
   const oe = safeOrigin((process.env.ENDPOINT || "").trim());
   if (om && oe) {
-    if (!/^5[1-9A-HJ-NP-Za-km-z]{46,47}$/.test(om)) stop("MINER is not an SS58 address");
+    if (!SS58_EXACT.test(om)) stop("MINER is not an SS58 address");
     const p = await proof({ miner: om, endpoint: oe, paid: 0, minEscrow: 0n });
-    list = p ? [p] : [];
+    queue = p ? [{ ...p, from: "pinned" }] : [];
+    outsideLoaded = true; // pinned mode never goes outside
   } else {
-    const found = discover();
-    console.log("candidate pairs found in public issues:", found.length);
-    const ranked = (await pool(found, 6, rank)).filter(Boolean)
-      .filter((c) => c.minEscrow <= escrow)
-      .sort((a, b) => b.paid - a.paid)
-      .slice(0, 30);
-    console.log("recently settled on the explorer:", ranked.length);
-    list = (await pool(ranked, 4, proof)).filter(Boolean);
+    queue = await loadHistoryList();
+    queue.forEach((c) => seen.add(c.miner));
+    console.log(`my recent miners with a working info-proof: ${queue.length} (want ${maxSessions})`);
+    if (queue.length < maxSessions) queue.push(...await loadOutside());
   }
-  console.log("miners with a working info-proof:", list.length);
-  for (const c of list.slice(0, 8)) {
-    console.log(`candidate ${c.miner.slice(0, 8)}... ${new URL(c.endpoint).hostname} model=${c.slug} paid6h=${c.paid}`);
+  console.log("miners ready:", queue.length);
+  for (const c of queue.slice(0, 8)) {
+    console.log(`candidate ${c.miner.slice(0, 8)}... ${new URL(c.endpoint).hostname} model=${c.slug} [${c.from}]`);
   }
-  if (!list.length) stop("no verified miner found right now; try again later");
+  if (!queue.length) stop("no verified miner found right now; try again later");
 
   if (!SEND) {
     console.log("DRY RUN: nothing was paid.");
@@ -201,24 +299,42 @@ async function main() {
 
   if (!api) {
     api = await connect();
-    if (api.genesisHash.toHex() !== GENESIS) stop("connected chain is not Testnet");
+    assertTestnet(api);
   }
   const spec = api.runtimeVersion.specVersion.toNumber();
   const supported = sdk.SUPPORTED_SPEC_VERSIONS;
   if (supported && ![...supported].map(Number).includes(spec)) stop(`SDK does not support runtime ${spec}`);
 
-  for (const c of list.slice(0, 3)) {
+  let done = 0;
+  let attempts = 0;
+  while (done < maxSessions && attempts < maxAttempts) {
+    // after a settled session only continue in all-in mode and inside the time budget
+    if (done > 0 && (!ALL || Date.now() - T_START > NEW_SESSION_DEADLINE_MS)) break;
+    if (!queue.length) {
+      if (outsideLoaded) break;
+      console.log("my recent miners are used up, looking outside...");
+      queue = await loadOutside();
+      if (!queue.length) break;
+    }
+    const c = queue.shift();
+    attempts++;
+
     // re-read the balance for every miner, because a failed try may still hold funds for a while
     const free = await freeOf(api, pair.address);
     let esc = escrow;
     if (ALL) {
-      esc = free > RESERVE ? free - RESERVE : 0n;
-      if (esc < minSpend) stop("not enough free FLOP left to try another miner; will retry later");
+      esc = spendableOf(free);
+      if (esc < minSpend) {
+        if (done > 0) break;
+        stop("not enough free FLOP left to try another miner; will retry later");
+      }
     } else if (free < esc + RESERVE) {
       stop("not enough free FLOP for the escrow and fees");
     }
-    console.log(`paying ${c.miner.slice(0, 8)}... at ${new URL(c.endpoint).hostname} (model ${c.slug}) escrow ${fmt(esc)} FLOP`);
+
+    console.log(`session ${done + 1}/${maxSessions}: paying ${c.miner.slice(0, 8)}... at ${new URL(c.endpoint).hostname} (model ${c.slug}, ${c.from}) escrow ${fmt(esc)} FLOP`);
     let preparedId = null;
+    let tid;
     try {
       const chat = {
         version: "flop.chat-turn.v2",
@@ -229,7 +345,6 @@ async function main() {
         ],
         max_tokens: 64,
       };
-      const timer = { id: null };
       const result = await Promise.race([
         sdk.runDirectSession({
           api,
@@ -244,27 +359,38 @@ async function main() {
           onPrepared: async (intent) => { preparedId = hex(intent.channelId); console.log("channel prepared:", preparedId); },
           onVerified: async () => { console.log("reply verified"); },
         }),
-        new Promise((_, rej) => { timer.id = setTimeout(() => rej(new Error("session timeout")), SESSION_TIMEOUT_MS); }),
+        new Promise((_, rej) => { tid = setTimeout(() => rej(new Error("session timeout")), SESSION_TIMEOUT_MS); }),
       ]);
-      clearTimeout(timer.id);
+      done++;
+      recordSuccess(c);
+      await sleep(4000);
+      const after = await freeOf(api, pair.address);
+      const used = free - after;
       console.log("SPEND OK");
       console.log("miner:", c.miner);
-      console.log("spent FLOP:", fmt(esc));
+      console.log("escrow locked:", fmt(esc), "FLOP");
+      console.log("balance used (approx, incl. fees):", used >= 0n ? fmt(used) : "-" + fmt(-used), "FLOP");
       console.log("channel:", hex(result.channelId));
       console.log("settleTx:", String(result.settleTx || ""));
       console.log("reply:", String(result.reply || "").slice(0, 120).replace(/\s+/g, " "));
-      await api.disconnect();
-      process.exit(0);
     } catch (e) {
-      const msg = String(e?.message || e).slice(0, 300);
+      const msg = short(e);
       console.log("session failed:", msg);
       if (msg === "session timeout") stop(`open outcome unknown; session timed out${preparedId ? " (channel " + preparedId + ")" : " before a channel was prepared"}; not retrying. Check the explorer before running again.`);
       if (/outcome unknown/i.test(msg)) stop("open outcome unknown; not retrying. Keep the channel id printed above.");
       if (/recovery failed/i.test(msg)) stop(`open outcome unknown; on-chain recovery failed${preparedId ? " (channel " + preparedId + ")" : ""}; escrow may still be locked. Run the recover workflow with this channel id before spending again.`);
       await sleep(5000);
+    } finally {
+      clearTimeout(tid);
     }
+  }
+
+  await api.disconnect();
+  if (done > 0) {
+    console.log(`sessions settled: ${done}/${maxSessions}`);
+    process.exit(0);
   }
   stop("no miner completed a paid session");
 }
 
-main().catch((e) => stop(String(e && e.message ? e.message : e).slice(0, 300)));
+main().catch((e) => stop(short(e)));
