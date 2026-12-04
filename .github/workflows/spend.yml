@@ -10,8 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       send:
-        description: "true = trả tiền thật, false = dry run"
-        default: "false"
+        description: "true = trả tiền thật, false = dry run, để trống = theo biến SEND của repo"
+        required: false
+        default: ""
   schedule:
     - cron: "17 */6 * * *"
 
