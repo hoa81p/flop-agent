@@ -84,7 +84,7 @@ jobs:
           done
           wc -c comments.txt
 
-      - name: Spend the whole balance (up to three sessions, three miners each)
+      - name: Spend the whole balance (one session, up to three miners)
         if: steps.gate.outputs.skip != 'true'
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
@@ -95,7 +95,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
-          max_attempts=3
+          max_attempts=1
           attempt=1
           success=0
           unknown=0
