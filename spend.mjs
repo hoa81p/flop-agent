@@ -19,7 +19,6 @@ const ALL = (process.env.MAX_FLOP || "").trim().toLowerCase() === "all";
 const SS58 = /\b5[1-9A-HJ-NP-Za-km-z]{46,47}\b/g;
 const SS58_EXACT = /^5[1-9A-HJ-NP-Za-km-z]{46,47}$/;
 const SKIP_HOSTS = /(^|\.)(github\.com|githubusercontent\.com|flop\.network|flop\.finance|flopscan\.io|polkadot\.js\.org|x\.com|twitter\.com|discord\.com|t\.me)$/;
-const RESERVE = 500_000_000_000_000_000n; // 0.5 FLOP always stays free for fees and refund calls
 const T_START = Date.now();
 const SESSION_TIMEOUT_MS = 22 * 60 * 1000; // a bit above maxDurationSeconds (20 min)
 const NEW_SESSION_DEADLINE_MS = 35 * 60 * 1000; // do not start another session after this
@@ -38,6 +37,9 @@ function parseFlop(s) {
   const [a, b = ""] = s.split(".");
   return BigInt(a + b.padEnd(18, "0"));
 }
+
+// FLOP that always stays free for fees and refund calls (default 0.5)
+const RESERVE = parseFlop((process.env.RESERVE_FLOP || "").trim() || "0.5");
 
 async function connect() {
   const provider = new WsProvider(RPC_WS, 2500, {}, 20000);
