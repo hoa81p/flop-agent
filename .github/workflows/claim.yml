@@ -104,7 +104,7 @@ jobs:
               echo "next free in ${secs}s, long runs in last 24h: ${long:-0}"
               if [ "$secs" -gt 0 ] && [ "$secs" -le 1200 ] && [ "${long:-0}" = "0" ]; then
                 if [ "$secs" -gt 25 ]; then sleep $((secs - 20)); fi
-                WAIT_MIN=10
+                if [ "${WAIT_MIN:-0}" -lt 10 ]; then WAIT_MIN=10; fi
               fi
             fi
           fi
@@ -116,7 +116,7 @@ jobs:
             code=${PIPESTATUS[0]}
             if [ "$code" = "0" ]; then break; fi
             if grep -qE 'agent_spend_missing|report_to_operator' out.txt; then break; fi
-            if [ "$(date +%s)" -lt "$end" ] && grep -qE 'faucet /limits is not ready|^HTTP (429|503)' out.txt; then
+            if [ "$(date +%s)" -lt "$end" ] && grep -qE 'faucet /limits is not ready|^HTTP (429|503)|faucet_busy|signing_held|indexer_unavailable' out.txt; then
               sleep 15
               continue
             fi
