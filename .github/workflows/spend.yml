@@ -1,5 +1,5 @@
 # Lưu file này tại: .github/workflows/flop-spend.yml
-# Cần trong repo: spend.mjs, package.json, package-lock.json (khóa phiên bản SDK)
+# Cần trong repo: spend.mjs (package.json / package-lock.json là tuỳ chọn, xem bước "Cài thư viện")
 # Secret:   AGENT_WALLET_SEED   (ví riêng chỉ để testnet)
 # Variables (tuỳ chọn): SEND=true  (chỉ đặt khi đã dry-run ổn)
 #                       MINER, ENDPOINT (ghim 1 miner; khi ghim chỉ chạy 1 phiên với miner đó)
@@ -33,10 +33,16 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
-          cache: npm
 
-      - name: Cài đúng phiên bản đã khóa
-        run: npm ci
+      # Có lockfile thì cài đúng phiên bản đã khóa; chưa có thì tự cài các thư viện script cần
+      - name: Cài thư viện
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            [ -f package.json ] || npm init -y
+            npm install --no-audit --no-fund @polkadot/api @polkadot/keyring @polkadot/util-crypto @flop-labs/sdk
+          fi
 
       # Lịch sử miner đã chi thành công, giữ giữa các lần chạy bằng cache
       - name: Khôi phục lịch sử miner
