@@ -21,7 +21,7 @@ const ALL = (process.env.MAX_FLOP || "").trim().toLowerCase() === "all";
 const PROBE = (process.env.PROBE || "true").trim().toLowerCase() !== "false";
 const SS58 = /\b5[1-9A-HJ-NP-Za-km-z]{46,47}\b/g;
 const SKIP_HOSTS = /(^|\.)(github\.com|githubusercontent\.com|flop\.network|flop\.finance|flopscan\.io|polkadot\.js\.org|x\.com|twitter\.com|discord\.com|t\.me)$/;
-const RESERVE = 500_000_000_000_000_000n; // keep 0.5 FLOP free for fees and refund calls
+const RESERVE = 3_500_000_000_000_000_000n; // keep 3.5 FLOP free for fees (one tx fee is about 2.66 FLOP) and refund calls
 const MINER_FEE_MIN = 3_000_000_000_000_000_000n; // a miner needs about 3 FLOP free to pay its evidence fees
 const REFUND_FEE_MIN = 20_000_000_000_000_000n; // 0.02 FLOP for one refund call
 const PROBE_MIN = 5_000_000_000_000_000n; // 0.005 FLOP
