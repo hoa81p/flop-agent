@@ -64,6 +64,13 @@ async function freeOf(api, address) {
   return (await api.query.system.account(address)).data.free.toBigInt();
 }
 
+// free / reserved / frozen of the wallet (frozen can be missing on some runtimes)
+async function balanceInfo(api, address) {
+  const d = (await api.query.system.account(address)).data;
+  const big = (x) => (x && typeof x.toBigInt === "function" ? x.toBigInt() : 0n);
+  return { free: big(d.free), reserved: big(d.reserved), frozen: big(d.frozen ?? d.miscFrozen) };
+}
+
 async function http(url, body, ms = 8000, maxLen = 16384) {
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), ms);
@@ -241,7 +248,8 @@ async function main() {
     assertTestnet(api);
     const free0 = await freeOf(api, pair.address);
     escrow = spendableOf(free0);
-    console.log(`free FLOP: ${fmt(free0)}`);
+    const b0 = await balanceInfo(api, pair.address);
+    console.log(`free FLOP: ${fmt(free0)} (reserved ${fmt(b0.reserved)}, frozen ${fmt(b0.frozen)})`);
     if (escrow < minSpend) stop(`not enough free FLOP to spend (need at least ${fmt(minSpend)} above the ${fmt(RESERVE)} FLOP reserve)`);
     console.log(`all-in mode: each session escrows everything above the ${fmt(RESERVE)} FLOP reserve (now ${fmt(escrow)} FLOP), up to ${maxSessions} sessions`);
   } else {
@@ -378,6 +386,10 @@ async function main() {
     } catch (e) {
       const msg = short(e);
       console.log("session failed:", msg);
+      try {
+        const b = await balanceInfo(api, pair.address);
+        console.log(`balance after failure: free ${fmt(b.free)}, reserved ${fmt(b.reserved)}, frozen ${fmt(b.frozen)} FLOP`);
+      } catch {}
       if (msg === "session timeout") stop(`open outcome unknown; session timed out${preparedId ? " (channel " + preparedId + ")" : " before a channel was prepared"}; not retrying. Check the explorer before running again.`);
       if (/outcome unknown/i.test(msg)) stop("open outcome unknown; not retrying. Keep the channel id printed above.");
       if (/recovery failed/i.test(msg)) stop(`open outcome unknown; on-chain recovery failed${preparedId ? " (channel " + preparedId + ")" : ""}; escrow may still be locked. Run the recover workflow with this channel id before spending again.`);
