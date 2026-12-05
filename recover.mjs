@@ -59,9 +59,24 @@ async function main() {
   if (!call) stop("unknown channel state; not sending anything");
   if (!api.tx.computeChannel || !api.tx.computeChannel[call]) stop(`this runtime has no computeChannel.${call}`);
 
+  const tx = api.tx.computeChannel[call](id);
+
+  // Ask the chain what this call costs (nothing is sent). Printed even when the balance is too low.
+  let estFee = null;
+  try {
+    const info = await tx.paymentInfo(pair);
+    estFee = info.partialFee.toBigInt();
+    console.log("estimated fee for", call + ":", fmt(estFee), "FLOP");
+  } catch (e) {
+    console.log("fee estimate not available:", String(e && e.message ? e.message : e).slice(0, 160));
+  }
+
   const free0 = (await api.query.system.account(pair.address)).data.free.toBigInt();
   console.log("free FLOP before:", fmt(free0));
-  if (free0 < FEE_MIN) stop("not enough free FLOP for the fee; send about 0.3 FLOP to the wallet address above, then run again");
+  const need = estFee !== null && estFee > FEE_MIN ? estFee : FEE_MIN;
+  if (free0 < need) {
+    stop(`not enough free FLOP for the fee: need at least ${fmt(need)} FLOP, have ${fmt(free0)}. Send a little more than the difference (to be safe, about ${fmt(need > free0 ? need - free0 + 500_000_000_000_000_000n : 0n)} FLOP) to the wallet address above, then run again`);
+  }
 
   if (!SEND) {
     console.log(`DRY RUN: would call computeChannel.${call}. Nothing was sent.`);
@@ -69,7 +84,6 @@ async function main() {
     process.exit(0);
   }
 
-  const tx = api.tx.computeChannel[call](id);
   await Promise.race([
     new Promise((resolve, reject) => {
       tx.signAndSend(pair, ({ status, dispatchError }) => {
