@@ -6,15 +6,19 @@ on:
   workflow_dispatch:
     inputs:
       send:
-        description: "false = dry run (find and check miners only), true = pay"
+        description: "false = dry run (checks the fee and finds miners only), true = pay"
         required: true
         default: "false"
         type: choice
         options: ["false", "true"]
       max_flop:
-        description: "FLOP to pay in one session, or the word all (whole balance minus fee reserve)"
+        description: "FLOP to pay in one session, or the word all (whole balance minus the fee reserve)"
         required: true
         default: "all"
+      max_fee:
+        description: "Highest network fee (FLOP) accepted for opening a channel; above it the run skips"
+        required: true
+        default: "1.3"
       auto:
         description: "true when started by the claim agent (respects the spend-stopped issue)"
         required: false
@@ -84,23 +88,23 @@ jobs:
           done
           wc -c comments.txt
 
-      - name: Spend the whole balance (one session, up to three miners)
+      - name: Spend the whole balance (up to three sessions, three miners each)
         if: steps.gate.outputs.skip != 'true'
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
           SEND: ${{ (github.event_name == 'schedule' || inputs.auto == 'true') && 'true' || inputs.send }}
           MAX_FLOP: ${{ inputs.max_flop || 'all' }}
+          MAX_OPEN_FEE: ${{ inputs.max_fee || '1.3' }}
           MINER: ${{ inputs.miner }}
           ENDPOINT: ${{ inputs.endpoint }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
-          max_attempts=1
+          max_attempts=3
           attempt=1
           success=0
           unknown=0
           nofunds=0
-          highgas=0
           code=0
           start=$(date +%s)
           while [ "$attempt" -le "$max_attempts" ]; do
@@ -114,19 +118,14 @@ jobs:
             if [ "$SEND" != "true" ]; then break; fi
             if [ "$code" = "0" ] && grep -q '^SPEND OK' out.txt; then success=1; break; fi
             if grep -qE 'outcome unknown|retain the original intent' out.txt; then unknown=1; break; fi
-            if grep -q '^SKIP: gas' out.txt; then highgas=1; break; fi
             if grep -q 'not enough free FLOP' out.txt; then nofunds=1; break; fi
+            if grep -q 'fee burn limit reached' out.txt; then break; fi
             attempt=$((attempt+1))
             if [ "$attempt" -le "$max_attempts" ]; then sleep 120; fi
           done
 
           if [ "$SEND" != "true" ]; then
             exit $code
-          fi
-
-          if [ "$highgas" = "1" ]; then
-            echo "Gas is too high right now. This session was skipped; resting until the next run."
-            exit 0
           fi
 
           if [ "$success" = "1" ]; then
@@ -145,9 +144,9 @@ jobs:
           fi
 
           if [ "$nofunds" = "1" ]; then
-            echo "Not enough free FLOP right now. Waiting for the next faucet grant."
+            echo "Not enough free FLOP right now (the balance must cover the minimum escrow plus the fee reserve). Waiting for the next faucet grant."
             exit 0
           fi
 
-          echo "No session settled in this run (miners busy or offline). Nothing was lost; the next run will try again."
+          echo "No session settled in this run (network fee above the limit, or miners busy or offline). Nothing was lost beyond failed-attempt fees; the next run will try again."
           exit 0
