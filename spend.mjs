@@ -376,12 +376,18 @@ async function main() {
   const fee0 = await openFee(api, pair);
   console.log(`network open fee now: ${fee0 === null ? "unknown" : fmt(fee0) + " FLOP"} (limit ${fmt(MAX_FEE)} FLOP)`);
   if (fee0 === null) soft("cannot read the network open fee, so nothing is paid (the fee limit cannot be checked)");
-  if (fee0 > MAX_FEE) soft(`network open fee ${fmt(fee0)} FLOP is above the limit ${fmt(MAX_FEE)} FLOP; skipping`);
+  const feeOk = fee0 <= MAX_FEE;
+  if (!feeOk) {
+    if (SEND) soft(`network open fee ${fmt(fee0)} FLOP is above the limit ${fmt(MAX_FEE)} FLOP; skipping`);
+    console.log("CHECK: the fee is above the limit, so a real run would skip now (the check continues)");
+  }
 
   // 2) the balance rule: escrow of at least the miners' minimum plus a fee-scaled reserve
   const free0 = await freeOf(api, pair.address);
   const reserve0 = reserveFor(fee0);
   console.log(`free FLOP: ${fmt(free0)} (reserve for fees: ${fmt(reserve0)})`);
+  const needTotal = needEscrow + reserve0;
+  console.log(`CHECK: free ${fmt(free0)} FLOP; a session needs at least ${fmt(needTotal)} FLOP (escrow ${fmt(needEscrow)} + fee reserve ${fmt(reserve0)}); ${free0 >= needTotal ? "balance is enough" : "short by " + fmt(needTotal - free0) + " FLOP"}`);
   let escrow;
   if (ALL) {
     const spendable = free0 > reserve0 ? free0 - reserve0 : 0n;
@@ -447,6 +453,7 @@ async function main() {
 
   if (!SEND) {
     console.log("DRY RUN: nothing was paid.");
+    console.log(feeOk ? "CHECK RESULT: CAN SPEND now (fee within limit, balance enough, miner ready)" : `CHECK RESULT: CANNOT SPEND now (fee ${fmt(fee0)} FLOP is above the limit ${fmt(MAX_FEE)} FLOP; the balance and a miner are fine)`);
     await api.disconnect();
     process.exit(0);
   }
