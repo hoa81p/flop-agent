@@ -100,6 +100,7 @@ jobs:
           success=0
           unknown=0
           nofunds=0
+          highgas=0
           code=0
           start=$(date +%s)
           while [ "$attempt" -le "$max_attempts" ]; do
@@ -113,6 +114,7 @@ jobs:
             if [ "$SEND" != "true" ]; then break; fi
             if [ "$code" = "0" ] && grep -q '^SPEND OK' out.txt; then success=1; break; fi
             if grep -qE 'outcome unknown|retain the original intent' out.txt; then unknown=1; break; fi
+            if grep -q '^SKIP: gas' out.txt; then highgas=1; break; fi
             if grep -q 'not enough free FLOP' out.txt; then nofunds=1; break; fi
             attempt=$((attempt+1))
             if [ "$attempt" -le "$max_attempts" ]; then sleep 120; fi
@@ -120,6 +122,11 @@ jobs:
 
           if [ "$SEND" != "true" ]; then
             exit $code
+          fi
+
+          if [ "$highgas" = "1" ]; then
+            echo "Gas is too high right now. This session was skipped; resting until the next run."
+            exit 0
           fi
 
           if [ "$success" = "1" ]; then
