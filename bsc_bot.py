@@ -55,8 +55,14 @@ TOKENS = {
     "LINK": ("0xF8A0BF9cF54Bb92F17374d9e9A321E6a111a51bD", 18),
     "LTC": ("0x4338665CBB7B2485A8855A139b75D5e34AB0DB94", 18),
     "DOT": ("0x7083609fCE4d1d8Dc0C979AAb8c869Ea2C873402", 18),
+    "TRX": ("0xCE7de646e7208a4Ef112cb6ed5038FA6cC6b12e3", 6),
+    "UNI": ("0xBf5140A22578168FD562DCcF235E5D43A02ce9B1", 18),
+    "AAVE": ("0xfb6115445Bff7b52FeB98650C87f44907E58f802", 18),
+    "ATOM": ("0x0Eb3a705fc54725037CC9e008bDede697f62F335", 18),
+    "FIL": ("0x0D8Ce2A99Bb6e3B7Db580eD848240e4a0F9aE153", 18),
+    "AVAX": ("0x1CE0c2827e2eF14D5C4f29a091d735A204794041", 18),
+    "TWT": ("0x4B0F1812e5Df2A09796481Ff14017e6005508003", 18),
 }
-GAS_UNITS = 400_000  # two swaps + two approvals, rough
 
 
 def _abi(name, ins, outs, mut="view"):
@@ -97,27 +103,65 @@ def quote(router, amount_in, path):
 
 # ---------- pure logic (tested without a chain) ----------
 
-def find_best(routers, usdt_addr, tokens, trade_wei):
-    """Best (buy router, sell router, token) by USDT returned minus USDT spent."""
-    best = None
-    for sym, tok in tokens.items():
-        buys = {}
-        for rn, r in routers.items():
-            out = quote(r, trade_wei, [usdt_addr, tok.address])
+def scan_token(routers, usdt_addr, wbnb_addr, tok, trade_wei):
+    """Best buy->sell for one token over: direct USDT pools and USDT->WBNB->token routes."""
+    buy_paths = [[usdt_addr, tok.address]]
+    if wbnb_addr:
+        buy_paths.append([usdt_addr, wbnb_addr, tok.address])
+    sell_paths = [list(reversed(bp)) for bp in buy_paths]
+    buys = []
+    for rn, r in routers.items():
+        for bp in buy_paths:
+            out = quote(r, trade_wei, bp)
             if out:
-                buys[rn] = out
-        for bn, out in buys.items():
-            for sn, r in routers.items():
-                if sn == bn:
-                    continue
-                back = quote(r, out, [tok.address, usdt_addr])
+                buys.append((out, rn, bp))
+    buys.sort(key=lambda x: x[0], reverse=True)
+    best = None
+    for out, bn, bp in buys[:2]:  # only the two cheapest ways to buy are tried against the sell side
+        for sn, r in routers.items():
+            if sn == bn:
+                continue
+            for sp in sell_paths:
+                back = quote(r, out, sp)
                 if back and (best is None or back - trade_wei > best["gross"]):
-                    best = {"sym": sym, "buy": bn, "sell": sn, "tokens": out, "back": back, "gross": back - trade_wei}
+                    best = {"sym": tok_name(tok), "buy": bn, "sell": sn, "buy_path": bp, "sell_path": sp,
+                            "tokens": out, "back": back, "gross": back - trade_wei}
     return best
 
 
+def tok_name(tok):
+    return getattr(tok, "sym", None) or tok.address
+
+
+def find_best(routers, usdt_addr, tokens, trade_wei, wbnb_addr=None, workers=6):
+    """Best opportunity over all tokens (tokens: {symbol: contract}). Runs tokens in parallel."""
+    from concurrent.futures import ThreadPoolExecutor
+    items = list(tokens.items())
+
+    def one(it):
+        sym, tok = it
+        try:
+            b = scan_token(routers, usdt_addr, wbnb_addr, tok, trade_wei)
+        except Exception:
+            return None
+        if b:
+            b["sym"] = sym
+        return b
+
+    with ThreadPoolExecutor(workers) as ex:
+        results = [b for b in ex.map(one, items) if b]
+    return max(results, key=lambda b: b["gross"]) if results else None
+
+
+def gas_units(best):
+    """Rough gas: 2 approvals + each swap (about 160k direct, 210k with one extra hop)."""
+    def swap_gas(path):
+        return 160_000 + 50_000 * (len(path) - 2)
+    return 100_000 + swap_gas(best["buy_path"]) + swap_gas(best["sell_path"])
+
+
 def net_usd(best, gas_price_wei, bnb_usdt):
-    gas_cost = gas_price_wei * GAS_UNITS / 1e18 * bnb_usdt
+    gas_cost = gas_price_wei * gas_units(best) / 1e18 * bnb_usdt
     return best["gross"] / 1e18 - gas_cost, gas_cost
 
 
@@ -189,35 +233,44 @@ def swap(w3, acct, router, amount_in, min_out, path, gas_price):
     return send(w3, acct, fn, gas_price)
 
 
-def sell_all(w3, acct, routers, usdt, tok, amount, gas_price, slip):
-    """Sell a token balance back to USDT on whichever router pays most."""
+def best_exit(routers, usdt, tok, amount):
+    """Best way to turn a token amount back into USDT: (router name, path, quoted out)."""
     best = None
     for rn, r in routers.items():
-        out = quote(r, amount, [tok.address, usdt.address])
-        if out and (best is None or out > best[1]):
-            best = (rn, out)
+        for path in ([tok.address, usdt.address], [tok.address, cs(WBNB), usdt.address]):
+            out = quote(r, amount, path)
+            if out and (best is None or out > best[2]):
+                best = (rn, path, out)
+    return best
+
+
+def sell_all(w3, acct, routers, usdt, tok, amount, gas_price, slip):
+    """Sell a token balance back to USDT on whichever router/path pays most."""
+    best = best_exit(routers, usdt, tok, amount)
     if not best:
         print("  no router can buy it back right now")
         return False
-    r = routers[best[0]]
+    rn, path, out = best
+    r = routers[rn]
     if not ensure_allowance(w3, acct, tok, r.address, amount, gas_price):
         return False
-    return swap(w3, acct, r, amount, int(best[1] * (1 - slip)), [tok.address, usdt.address], gas_price)
+    return swap(w3, acct, r, amount, int(out * (1 - slip)), path, gas_price)
 
 
 def execute(w3, acct, routers, tokens, usdt, best, trade_wei, gas_price, a):
     tok = tokens[best["sym"]]
     rb, rs = routers[best["buy"]], routers[best["sell"]]
-    print(f"LIVE trade: buy {best['sym']} on {best['buy']}, sell on {best['sell']}")
+    print(f"LIVE trade: buy {best['sym']} on {best['buy']} ({len(best['buy_path']) - 1} hop), "
+          f"sell on {best['sell']} ({len(best['sell_path']) - 1} hop)")
     if not ensure_allowance(w3, acct, usdt, rb.address, trade_wei, gas_price):
         return
     before = tok.functions.balanceOf(acct.address).call()
-    if not swap(w3, acct, rb, trade_wei, int(best["tokens"] * (1 - a.slippage)), [usdt.address, tok.address], gas_price):
+    if not swap(w3, acct, rb, trade_wei, int(best["tokens"] * (1 - a.slippage)), best["buy_path"], gas_price):
         return
     got = tok.functions.balanceOf(acct.address).call() - before
     # sell leg must at least break even, otherwise it reverts and we unwind below
     ok = ensure_allowance(w3, acct, tok, rs.address, got, gas_price) and \
-        swap(w3, acct, rs, got, trade_wei, [tok.address, usdt.address], gas_price)
+        swap(w3, acct, rs, got, trade_wei, best["sell_path"], gas_price)
     if not ok:
         print("  sell leg failed, selling the token back at the best price")
         sell_all(w3, acct, routers, usdt, tok, tok.functions.balanceOf(acct.address).call(), gas_price, 0.01)
@@ -229,9 +282,9 @@ def cleanup(w3, acct, routers, tokens, usdt, gas_price):
         bal = tok.functions.balanceOf(acct.address).call()
         if bal <= 0:
             continue
-        worth = max([quote(r, bal, [tok.address, usdt.address]) or 0 for r in routers.values()])
-        if worth > 10 ** 18:
-            print(f"cleanup: selling leftover {sym} (~{worth / 1e18:.2f} USDT)")
+        ex = best_exit(routers, usdt, tok, bal)
+        if ex and ex[2] > 10 ** 18:
+            print(f"cleanup: selling leftover {sym} (~{ex[2] / 1e18:.2f} USDT)")
             sell_all(w3, acct, routers, usdt, tok, bal, gas_price, 0.01)
 
 
@@ -245,12 +298,12 @@ def cycle(w3, acct, routers, tokens, usdt, a, state):
     first = next(iter(routers.values()))
     bnb_usdt = (quote(first, 10 ** 18, [cs(WBNB), usdt.address]) or 0) / 1e18
     trade_wei = int(a.trade_usdt * 10 ** 18)
-    best = find_best(routers, usdt.address, tokens, trade_wei)
+    best = find_best(routers, usdt.address, tokens, trade_wei, cs(WBNB))
     if not best:
         print(time.strftime("%H:%M:%S"), "no quotes")
         return
     net, gas_cost = net_usd(best, gas_price, bnb_usdt)
-    print(f"{time.strftime('%H:%M:%S')} best: {best['sym']} buy {best['buy']} -> sell {best['sell']}  "
+    print(f"{time.strftime('%H:%M:%S')} best: {best['sym']} buy {best['buy']}({len(best['buy_path']) - 1}h) -> sell {best['sell']}({len(best['sell_path']) - 1}h)  "
           f"gross {best['gross'] / 1e18:+.4f}  gas ~{gas_cost:.4f}  net {net:+.4f} USDT")
     if net < a.min_profit_usd:
         return
