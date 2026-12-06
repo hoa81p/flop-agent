@@ -120,6 +120,7 @@ jobs:
             if grep -qE 'outcome unknown|retain the original intent' out.txt; then unknown=1; break; fi
             if grep -q 'not enough free FLOP' out.txt; then nofunds=1; break; fi
             if grep -q 'fee burn limit reached' out.txt; then break; fi
+            if grep -qE 'cannot read the network open fee|above the limit' out.txt; then break; fi
             attempt=$((attempt+1))
             if [ "$attempt" -le "$max_attempts" ]; then sleep 120; fi
           done
