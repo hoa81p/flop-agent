@@ -1,0 +1,59 @@
+name: BSC DEX bot
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry = quotes only (nothing is sent), live = real transactions"
+        required: true
+        default: "dry"
+        type: choice
+        options: ["dry", "live"]
+      trade_usdt:
+        description: "USDT used per trade"
+        required: true
+        default: "20"
+      loop_minutes:
+        description: "How many minutes to keep checking (0 = a single check)"
+        required: true
+        default: "10"
+      min_profit_usd:
+        description: "Minimum profit after gas, in USDT"
+        required: true
+        default: "0.10"
+
+permissions:
+  contents: read
+
+# Never two runs at once (two bots on one wallet would fight over the same funds)
+concurrency:
+  group: bsc-bot
+  cancel-in-progress: false
+
+jobs:
+  bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install web3
+        run: pip install web3
+
+      - name: Run the bot
+        env:
+          MODE: ${{ inputs.mode }}
+          TRADE_USDT: ${{ inputs.trade_usdt }}
+          LOOP_MINUTES: ${{ inputs.loop_minutes }}
+          MIN_PROFIT: ${{ inputs.min_profit_usd }}
+          BOT_PRIVATE_KEY: ${{ secrets.BOT_PRIVATE_KEY }}
+          BOT_ADDRESS: "0x747b54455ed8e48832e1645e367364a5c7cb79bd"
+          LIVE_CONFIRM: ${{ inputs.mode == 'live' && 'YES' || 'NO' }}
+        run: |
+          python bsc_bot.py --mode "$MODE" --trade-usdt "$TRADE_USDT" \
+            --loop-minutes "$LOOP_MINUTES" --min-profit-usd "$MIN_PROFIT" \
+            --max-trades 3 --stop-below-usdt 5
