@@ -3,7 +3,7 @@
 // v5 (after the Dec 4 runtime upgrade made channel opens expensive and variable):
 //  - reads the network fee of opening a channel before every paid session and skips when it is
 //    above MAX_OPEN_FEE (default 1.3 FLOP), because a failed open still pays the full fee
-//  - keeps a reserve of 3 x that fee (+0.2 FLOP) for the open and for refund calls
+//  - keeps a reserve of 1.5 x that fee (+0.2 FLOP) for the open and for refund calls
 //  - never opens below the 3.5 FLOP minimum escrow
 //  - stops a run once more than BURN_MAX (default 3 FLOP) was lost to failed attempts
 //  - each run looks for up to three miners that recently settled payments on the explorer and only
@@ -50,7 +50,7 @@ const MAX_FEE = parseFlop((process.env.MAX_OPEN_FEE || "1.3").trim()); // highes
 const MIN_ESCROW = parseFlop((process.env.MIN_ESCROW || "3.5").trim()); // the miners' minimum escrow
 const BURN_MAX = parseFlop((process.env.BURN_MAX || "3").trim()); // most FLOP a run may lose to failed attempts
 const REFUND_FEE_MIN = MAX_FEE + MAX_FEE / 4n; // free FLOP needed for one refund call
-const reserveFor = (fee) => (fee === null ? MAX_FEE * 3n : fee * 3n) + EXTRA_RESERVE;
+const reserveFor = (fee) => ((fee === null ? MAX_FEE : fee) * 3n) / 2n + EXTRA_RESERVE; // 1.5 x the open fee + 0.2 FLOP
 
 async function connect() {
   const provider = new WsProvider(RPC_WS, 2500, {}, 20000);
