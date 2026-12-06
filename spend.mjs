@@ -17,6 +17,7 @@ const SS58 = /\b5[1-9A-HJ-NP-Za-km-z]{46,47}\b/g;
 const SKIP_HOSTS = /(^|\.)(github\.com|githubusercontent\.com|flop\.network|flop\.finance|flopscan\.io|polkadot\.js\.org|x\.com|twitter\.com|discord\.com|t\.me)$/;
 const RESERVE = 500_000_000_000_000_000n; // keep 0.5 FLOP free for fees and refund calls
 const SESSION_TIMEOUT_MS = 28 * 60 * 1000; // give up on one paid session after 28 minutes
+const MAX_GAS = process.env.MAX_GAS_FLOP ? null : 200_000_000_000_000_000n; // skip the session when the fee to open a channel is above 0.2 FLOP
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const shuffle = (arr) => { const x = [...arr]; for (let i = x.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [x[i], x[j]] = [x[j], x[i]]; } return x; };
@@ -136,6 +137,35 @@ async function proof(c) {
   return { ...c, slug };
 }
 
+// Ask the chain what opening a channel (computeChannel.forceOpen) would cost right now. Nothing is sent.
+async function estimateOpenFee(api, pair) {
+  const fn = api.tx.computeChannel && api.tx.computeChannel.forceOpen;
+  if (!fn) return null;
+  const args = fn.meta.args.map((a) => api.registry.createType(api.registry.createLookupType(a.type)));
+  const info = await fn(...args).paymentInfo(pair);
+  return info.partialFee.toBigInt();
+}
+
+// Skip the whole session (and rest until the next run) when the gas is too high.
+async function gasGate(api, pair) {
+  const limit = process.env.MAX_GAS_FLOP ? parseFlop(process.env.MAX_GAS_FLOP.trim()) : MAX_GAS;
+  let fee = null;
+  try { fee = await estimateOpenFee(api, pair); } catch (e) {
+    console.log("fee estimate failed:", String((e && e.message) || e).slice(0, 160));
+  }
+  if (fee === null) {
+    console.log("SKIP: gas unknown, cannot estimate the fee to open a channel; resting until the next run (nothing was paid)");
+    await api.disconnect();
+    process.exit(0);
+  }
+  console.log(`gas to open a channel: ${fmt(fee)} FLOP (limit ${fmt(limit)} FLOP)`);
+  if (fee > limit) {
+    console.log(`SKIP: gas too high (${fmt(fee)} > ${fmt(limit)} FLOP); skipping this session and resting until the next run (nothing was paid)`);
+    await api.disconnect();
+    process.exit(0);
+  }
+}
+
 async function main() {
   const phrase = (process.env.AGENT_WALLET_SEED || "").trim().split(/\s+/).join(" ");
   if (!phrase) stop("AGENT_WALLET_SEED is not set");
@@ -170,6 +200,12 @@ async function main() {
   } else {
     escrow = parseFlop(process.env.MAX_FLOP || "0.005");
   }
+
+  if (!api) {
+    api = await connect();
+    if (api.genesisHash.toHex() !== GENESIS) stop("connected chain is not Testnet");
+  }
+  await gasGate(api, pair);
 
   let list;
   let outside = false;
