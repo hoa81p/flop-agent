@@ -91,10 +91,8 @@ async function openFee(api, pair) {
   try {
     const call = api.tx.computeChannel && api.tx.computeChannel.forceOpen;
     if (!call) return null;
-    const args = call.meta.args.map((a) => {
-      const t = api.registry.createLookupType ? api.registry.createLookupType(a.type) : a.type.toString();
-      return api.createType(t);
-    });
+    // a.type is a string-like value (not a numeric lookup id), so build each default argument from its type name
+    const args = call.meta.args.map((a) => api.registry.createType(a.type.toString()));
     const info = await call(...args).paymentInfo(pair.address);
     return info.partialFee.toBigInt();
   } catch (e) {
