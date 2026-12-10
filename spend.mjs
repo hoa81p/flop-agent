@@ -44,6 +44,46 @@ const idHex = (x) => (typeof x === "string" ? x.replace(/^0x/, "") : hex(x));
 const fmt = (w) => (Number(w / 10_000_000_000_000n) / 100000).toFixed(5);
 const num = (s) => Number(String(s).replace(/,/g, ""));
 
+// The question sent in each paid session. PROMPT (an Actions variable) overrides it; otherwise one of these
+// is picked at random, so wallets and runs do not all send the same sentence.
+const PROMPTS = [
+  "Explain in one sentence what a hash function does.",
+  "Give me one tip for learning a new language faster.",
+  "What is the difference between a process and a thread, in one sentence?",
+  "Suggest a name for a small coffee shop that sells books.",
+  "Why is the sky blue? Answer in one sentence.",
+  "Describe how a binary search works in one sentence.",
+  "Give one reason to drink more water during the day.",
+  "What does an API do, in simple words?",
+  "Write one short line about the sea at night.",
+  "What is a good first step when debugging a program?",
+  "Explain what an escrow is in one sentence.",
+  "Name one healthy snack that is quick to prepare.",
+  "What is the capital of Australia, and one fact about it?",
+  "Explain recursion to a beginner in one sentence.",
+  "Give one tip for a calm morning routine.",
+  "What is inflation, in one short sentence?",
+  "Suggest a title for a story about a lost umbrella.",
+  "How do plants make food from sunlight, in one sentence?",
+  "What is the main idea of supply and demand?",
+  "Give one tip to keep a laptop battery healthy.",
+  "Explain what a database index is in one sentence.",
+  "Why do cats purr? Answer briefly.",
+  "Suggest one weekend activity that costs nothing.",
+  "What is the difference between weather and climate?",
+  "Give a short reminder to stretch while working.",
+  "Describe what a blockchain is in one sentence.",
+  "What makes a password strong? Answer in one sentence.",
+  "Suggest one way to save a little money each week.",
+  "Explain what machine learning is to a ten year old.",
+  "What is a good question to ask at the end of an interview?",
+];
+const pickPrompt = () => {
+  const custom = (process.env.PROMPT || "").trim();
+  if (custom) return custom.slice(0, 300);
+  return PROMPTS[Math.floor(Math.random() * PROMPTS.length)];
+};
+
 // Miners whose paid session failed are remembered between runs (the workflow restores and saves this file).
 const BAD_FILE = ".bad-miners.json";
 const BAD_MS = Number(process.env.BAD_HOURS || 6) * 3600 * 1000;
@@ -350,12 +390,14 @@ async function runOne(api, pair, c, esc, label) {
   let verified = false;
   const timer = { id: null };
   try {
+    const userText = pickPrompt();
+    console.log(`${label} question: ${userText}`);
     const chat = {
       version: "flop.chat-turn.v2",
       model: c.slug,
       messages: [
         { role: "system", content: "/no_think\nAnswer in one short sentence." },
-        { role: "user", content: "Say hello in one short sentence. /no_think" },
+        { role: "user", content: userText + " /no_think" },
       ],
       max_tokens: 64,
     };
