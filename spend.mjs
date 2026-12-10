@@ -323,10 +323,31 @@ async function capacityOk(api, miner) {
   return true;
 }
 
+// Reads a channel's state from finalized storage on a fresh connection.
+// Returns "none" (no such channel), the state name (Open, PendingAck, Settling, Closed, ...) or null when unreadable.
+async function channelName(id) {
+  let a = null;
+  try {
+    a = await connect();
+    const head = await a.rpc.chain.getFinalizedHead();
+    const at = await a.at(head);
+    const ch = await at.query.computeChannel.channels(id);
+    if (ch.isNone) return "none";
+    const human = ch.unwrap().toHuman();
+    const sf = human && human.state;
+    return typeof sf === "string" ? sf : Object.keys(sf || {})[0] || "unknown";
+  } catch {
+    return null;
+  } finally {
+    try { if (a) await a.disconnect(); } catch {}
+  }
+}
+
 // One paid session. Returns { ok: true, result } or { ok: false }.
 // A channel with an unknown outcome stops the whole run with exit 1.
 async function runOne(api, pair, c, esc, label) {
   let preparedId = null;
+  let verified = false;
   const timer = { id: null };
   try {
     const chat = {
@@ -353,7 +374,7 @@ async function runOne(api, pair, c, esc, label) {
           preparedId = idHex(intent.channelId);
           console.log(`${label} channel prepared:`, preparedId);
         },
-        onVerified: async () => { console.log(`${label} reply verified`); },
+        onVerified: async () => { verified = true; console.log(`${label} reply verified`); },
       }),
       new Promise((_, rej) => { timer.id = setTimeout(() => rej(new Error("session timeout")), SESSION_TIMEOUT_MS); }),
     ]);
@@ -364,7 +385,30 @@ async function runOne(api, pair, c, esc, label) {
     const msg = String(e?.message || e).slice(0, 300);
     console.log(`${label} session failed:`, msg);
     if (msg === "session timeout") stop(`open outcome unknown; session timed out${preparedId ? " (channel " + preparedId + ")" : " before a channel was prepared"}; not retrying. Check the explorer before running again.`);
-    if (/outcome unknown/i.test(msg)) stop("open outcome unknown; not retrying. Keep the channel id printed above.");
+    if (/outcome unknown/i.test(msg)) {
+      // The connection may simply have dropped. Read the channel on a fresh connection instead of giving up.
+      const m = String(e?.message || e).match(/0x[0-9a-fA-F]{64}/);
+      const cid = m ? m[0] : preparedId ? "0x" + preparedId.replace(/^0x/, "") : null;
+      if (!cid) stop("open outcome unknown; no channel id was captured; not retrying. Look for the channel id in the log above.");
+      console.log(`outcome unknown; checking channel ${cid} on a fresh connection (up to about 3 minutes)...`);
+      let state = null;
+      for (let k = 0; k < 9; k++) {
+        await sleep(20000);
+        state = await channelName(cid);
+        console.log(`channel state check ${k + 1}/9:`, state === null ? "unreadable" : state);
+        if (state === "none" || (state && /Closed|Settled/i.test(state))) break;
+      }
+      let r;
+      if (state === "none" || (state && /Closed|Settled/i.test(state))) r = "gone";
+      else r = await selfRecover(pair, cid);
+      if (r === "failed") stop(`open outcome unknown; the channel could not be checked or refunded (channel ${cid}); escrow may still be locked. Run the recover workflow with this channel id before spending again.`);
+      console.log("channel check result:", r);
+      if (r === "gone" && verified) {
+        console.log("the channel is closed and the reply was verified before the connection dropped, so the session counts as paid");
+        return { ok: true, result: { channelId: cid, settleTx: "(settled while reconnecting)", reply: "(reply verified before the connection dropped)" } };
+      }
+      return { ok: false, msg };
+    }
     if (/recovery failed/i.test(msg)) {
       if (!preparedId) stop("open outcome unknown; on-chain recovery failed and no channel id was captured; run the recover workflow with the channel id from the log.");
       console.log("the SDK could not refund the escrow; trying our own refund on a fresh connection...");
