@@ -88,6 +88,15 @@ jobs:
           done
           wc -c comments.txt
 
+      - name: Remember miners that failed (restored from the last run)
+        if: steps.gate.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: .bad-miners.json
+          key: bad-miners-${{ github.run_id }}
+          restore-keys: |
+            bad-miners-
+
       - name: Spend the whole balance (up to three sessions, three miners each)
         if: steps.gate.outputs.skip != 'true'
         env:
