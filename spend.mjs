@@ -8,6 +8,10 @@
 //  - stops a run once more than BURN_MAX (default 3 FLOP) was lost to failed attempts
 //  - each run looks for up to three miners that recently settled payments on the explorer and only
 //    when none is ready it looks at other candidates
+//  - remembers miners whose paid session failed and skips them for BAD_HOURS (default 6) hours
+//  - re-checks the miner's info-proof right before opening the channel
+//  - a dry run also prints the smallest escrow that miners recently settled
+//  - low-balance mode: when the balance cannot pay the normal 3.5 escrow, it spends everything except exactly 0.2 FLOP
 //  - fails softly (exit 0) unless a channel has an unknown outcome (exit 1)
 import { readFileSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
@@ -40,6 +44,24 @@ const idHex = (x) => (typeof x === "string" ? x.replace(/^0x/, "") : hex(x));
 const fmt = (w) => (Number(w / 10_000_000_000_000n) / 100000).toFixed(5);
 const num = (s) => Number(String(s).replace(/,/g, ""));
 
+// Miners whose paid session failed are remembered between runs (the workflow restores and saves this file).
+const BAD_FILE = ".bad-miners.json";
+const BAD_MS = Number(process.env.BAD_HOURS || 6) * 3600 * 1000;
+const badKey = (c) => c.miner + "|" + c.endpoint;
+function loadBad() {
+  try {
+    const raw = JSON.parse(readFileSync(BAD_FILE, "utf8"));
+    const out = {};
+    for (const [k, t] of Object.entries(raw || {})) if (Date.now() - Number(t) < BAD_MS) out[k] = Number(t);
+    return out;
+  } catch { return {}; }
+}
+function markBad(c) {
+  const b = loadBad();
+  b[badKey(c)] = Date.now();
+  try { writeFileSync(BAD_FILE, JSON.stringify(b)); } catch {}
+}
+
 function parseFlop(s) {
   if (!/^\d+(\.\d{1,18})?$/.test(s)) stop("an amount setting is not a valid number");
   const [a, b = ""] = s.split(".");
@@ -51,6 +73,12 @@ const MIN_ESCROW = parseFlop((process.env.MIN_ESCROW || "3.5").trim()); // the m
 const BURN_MAX = parseFlop((process.env.BURN_MAX || "3").trim()); // most FLOP a run may lose to failed attempts
 const REFUND_FEE_MIN = MAX_FEE + MAX_FEE / 4n; // free FLOP needed for one refund call
 const reserveFor = (fee) => ((fee === null ? MAX_FEE : fee) * 3n) / 2n + EXTRA_RESERVE; // 1.5 x the open fee + 0.2 FLOP
+// Low-balance mode: when the balance is too small for the normal escrow, spend everything except exactly 0.2 FLOP
+// By default it starts as soon as the free balance cannot pay the normal escrow plus the fee reserve;
+// set LOW_BALANCE_BELOW (for example 1) to use a fixed limit instead.
+const LOW_BELOW = process.env.LOW_BALANCE_BELOW ? parseFlop(process.env.LOW_BALANCE_BELOW.trim()) : null;
+const LOW_RESERVE = parseFlop("0.2");
+const LOW_MIN = parseFlop((process.env.LOW_MIN_ESCROW || "0.05").trim()); // smallest escrow worth opening in this mode
 
 async function connect() {
   const provider = new WsProvider(RPC_WS, 2500, {}, 20000);
@@ -357,7 +385,8 @@ async function main() {
   console.log("Wallet address:", pair.address);
 
   const minSpend = parseFlop(process.env.MIN_FLOP || "0.5");
-  const needEscrow = minSpend > MIN_ESCROW ? minSpend : MIN_ESCROW;
+  const normalNeed = minSpend > MIN_ESCROW ? minSpend : MIN_ESCROW;
+  const isLow = (free, fee) => (LOW_BELOW !== null ? free < LOW_BELOW : free < normalNeed + reserveFor(fee));
 
   let g;
   for (let k = 0; k < 4; k++) {
@@ -384,20 +413,26 @@ async function main() {
 
   // 2) the balance rule: escrow of at least the miners' minimum plus a fee-scaled reserve
   const free0 = await freeOf(api, pair.address);
-  const reserve0 = reserveFor(fee0);
+  const lowMode = isLow(free0, fee0);
+  const needEscrow = lowMode ? LOW_MIN : normalNeed;
+  const reserve0 = lowMode ? LOW_RESERVE : reserveFor(fee0);
+  if (lowMode) console.log(`LOW-BALANCE MODE: free FLOP is too small for the normal escrow; everything except ${fmt(LOW_RESERVE)} FLOP goes into escrow`);
   console.log(`free FLOP: ${fmt(free0)} (reserve for fees: ${fmt(reserve0)})`);
   const needTotal = needEscrow + reserve0;
   console.log(`CHECK: free ${fmt(free0)} FLOP; a session needs at least ${fmt(needTotal)} FLOP (escrow ${fmt(needEscrow)} + fee reserve ${fmt(reserve0)}); ${free0 >= needTotal ? "balance is enough" : "short by " + fmt(needTotal - free0) + " FLOP"}`);
   let escrow;
-  if (ALL) {
+  const shortReasons = [];
+  const short = (m) => { if (SEND) soft(m); console.log("CHECK: " + m); shortReasons.push(m); };
+  if (lowMode && fee0 > LOW_RESERVE) short(`low-balance mode: the open fee ${fmt(fee0)} FLOP is above the ${fmt(LOW_RESERVE)} FLOP that stays in the wallet`);
+  if (ALL || lowMode) {
     const spendable = free0 > reserve0 ? free0 - reserve0 : 0n;
-    if (spendable < needEscrow) soft(`not enough free FLOP to spend (need an escrow of at least ${fmt(needEscrow)} above the fee reserve ${fmt(reserve0)})`);
+    if (spendable < needEscrow) short(`not enough free FLOP to spend (need an escrow of at least ${fmt(needEscrow)} above the fee reserve ${fmt(reserve0)})`);
     escrow = spendable;
     console.log(`all-in mode: escrow would be ${fmt(escrow)} FLOP`);
   } else {
     escrow = parseFlop(process.env.MAX_FLOP || "3.5");
     if (escrow < MIN_ESCROW) soft(`MAX_FLOP is below the minimum escrow ${fmt(MIN_ESCROW)}`);
-    if (free0 < escrow + reserve0) soft("not enough free FLOP for the escrow and the fee reserve");
+    if (free0 < escrow + reserve0) short("not enough free FLOP for the escrow and the fee reserve");
   }
 
   // 3) the burn budget: failed attempts still pay the fee, so stop after losing too much in one job
@@ -425,7 +460,15 @@ async function main() {
     console.log("candidate pairs found in public issues:", found.length);
     const fresh = (c) => c.ageMin <= 30 && c.ratio >= 0.8;
     // a) miners that recently settled payments on the explorer
-    const rankedAll = (await pool(found, 6, rank)).filter(Boolean).filter((c) => c.minEscrow <= escrow);
+    const rankAllRaw = (await pool(found, 6, rank)).filter(Boolean);
+    const seenEsc = rankAllRaw.map((c) => c.minEscrow).filter((x) => x > 0n);
+    if (seenEsc.length) {
+      const lowest = seenEsc.reduce((a, b) => (a < b ? a : b));
+      const fits = rankAllRaw.filter((c) => c.minEscrow <= escrow).length;
+      console.log(`CHECK: smallest escrow of recent settled sessions: ${fmt(lowest)} FLOP; miners at or below your escrow ${fmt(escrow)}: ${fits} of ${rankAllRaw.length}`);
+    }
+    // when the balance is short (dry run only) do not filter by escrow, so the check still lists the miners
+    const rankedAll = rankAllRaw.filter((c) => shortReasons.length > 0 || c.minEscrow <= escrow);
     console.log("miners with recent settled payments on the explorer:", rankedAll.length);
     const ranked = [...rankedAll]
       .sort((a, b) => (Number(fresh(b)) - Number(fresh(a))) || (b.score - a.score))
@@ -434,6 +477,10 @@ async function main() {
     const good = proven.filter(fresh);
     const rest = proven.filter((c) => !fresh(c));
     list = [...shuffle(good.slice(0, 12)), ...good.slice(12), ...rest];
+    const bad0 = loadBad();
+    const nBad0 = list.length;
+    list = list.filter((c) => !bad0[badKey(c)]);
+    if (nBad0 !== list.length) console.log(`skipping ${nBad0 - list.length} miner(s) that failed in the last ${BAD_MS / 3600000} hours`);
     // b) only when none of them is ready: look at the other candidates
     if (!list.length) {
       outside = true;
@@ -441,7 +488,8 @@ async function main() {
       const seen = new Set(rankedAll.map((c) => c.miner + "|" + c.endpoint));
       const others = shuffle(found.filter((c) => !seen.has(c.miner + "|" + c.endpoint))).slice(0, 40);
       const po = (await pool(others, 4, proof)).filter(Boolean);
-      list = po.map((c) => ({ ...c, paid: 0, bad: 0, ratio: 0, ageMin: 9999, minEscrow: 0n, score: 0 }));
+      list = po.map((c) => ({ ...c, paid: 0, bad: 0, ratio: 0, ageMin: 9999, minEscrow: 0n, score: 0 }))
+        .filter((c) => !bad0[badKey(c)]);
     }
   }
   console.log(outside ? "source: other candidates (no recent settled payment)" : "source: miners with recent settled payments");
@@ -453,7 +501,10 @@ async function main() {
 
   if (!SEND) {
     console.log("DRY RUN: nothing was paid.");
-    console.log(feeOk ? "CHECK RESULT: CAN SPEND now (fee within limit, balance enough, miner ready)" : `CHECK RESULT: CANNOT SPEND now (fee ${fmt(fee0)} FLOP is above the limit ${fmt(MAX_FEE)} FLOP; the balance and a miner are fine)`);
+    const why = [];
+    if (!feeOk) why.push(`fee ${fmt(fee0)} FLOP is above the limit ${fmt(MAX_FEE)} FLOP`);
+    if (shortReasons.length) why.push("balance too low: " + shortReasons.join("; "));
+    console.log(why.length ? `CHECK RESULT: CANNOT SPEND now (${why.join(" | ")})` : "CHECK RESULT: CAN SPEND now (fee within limit, balance enough, miner ready)");
     await api.disconnect();
     process.exit(0);
   }
@@ -488,14 +539,22 @@ async function main() {
     if (startFree > free && startFree - free > BURN_MAX) {
       soft(`fee burn limit reached in this run (lost ${fmt(startFree - free)} FLOP, limit ${fmt(BURN_MAX)}); will try again later`);
     }
-    const reserve = reserveFor(fee);
+    const lowNow = isLow(free, fee);
+    const needNow = lowNow ? LOW_MIN : normalNeed;
+    if (lowNow && fee > LOW_RESERVE) soft(`low-balance mode: the open fee ${fmt(fee)} FLOP is above the ${fmt(LOW_RESERVE)} FLOP that stays in the wallet; skipping`);
+    const reserve = lowNow ? LOW_RESERVE : reserveFor(fee);
     let esc = escrow;
-    if (ALL) {
+    if (ALL || lowNow) {
       esc = free > reserve ? free - reserve : 0n;
-      if (esc < needEscrow) soft(`not enough free FLOP left to try another miner (need an escrow of at least ${fmt(needEscrow)} above ${fmt(reserve)} of fee reserve)`);
+      if (esc < needNow) soft(`not enough free FLOP left to try another miner (need an escrow of at least ${fmt(needNow)} above ${fmt(reserve)} of fee reserve)`);
     } else if (free < esc + reserve) {
       soft("not enough free FLOP for the escrow and the fee reserve");
     }
+
+    // re-check that the miner still answers and is ready, right before paying
+    const again = await proof(c);
+    if (!again) { console.log(`skipping ${c.miner.slice(0, 8)}...: not ready any more (info-proof failed just now)`); continue; }
+    c.slug = again.slug;
 
     tries++;
     console.log(`miner ${tries} of ${MAX_TRIES}: ${c.miner.slice(0, 8)}... at ${new URL(c.endpoint).hostname} (model ${c.slug}); open fee ${fmt(fee)} FLOP; escrow ${fmt(esc)} FLOP`);
@@ -510,6 +569,8 @@ async function main() {
       try { await api.disconnect(); } catch {}
       process.exit(0);
     }
+    markBad(c);
+    console.log(`remembering ${c.miner.slice(0, 8)}... as failed for ${BAD_MS / 3600000} hours`);
     await sleep(5000);
   }
   soft("no miner completed a paid session in this run; will try again");
