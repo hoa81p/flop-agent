@@ -15,6 +15,8 @@ function stop(msg) {
   process.exit(1);
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function getJson(url, body) {
   const opts = body
     ? { method: "POST", headers: { ...HEADERS, "content-type": "application/json" }, body: JSON.stringify(body) }
@@ -26,6 +28,26 @@ async function getJson(url, body) {
   return { status: res.status, json, text };
 }
 
+// Reads a JSON answer for the checks. A rate limit (HTTP 429), a server error or an answer that is not JSON
+// is a temporary problem, not proof of a wrong network: wait (as the answer asks) and try again, up to 3 times.
+async function checkJson(url, body, label) {
+  let last = null;
+  for (let i = 0; i < 3; i++) {
+    let r;
+    try { r = await getJson(url, body); } catch (e) { r = { status: 0, json: null, text: String(e && e.message ? e.message : e) }; }
+    last = r;
+    const temporary = r.status === 0 || r.status === 429 || r.status >= 500 || !r.json;
+    if (!temporary) return r;
+    const wait = Math.min(Math.max(Number(r.json && r.json.retry_after) || 0, 30), 120) * (i + 1);
+    console.log(`${label}: temporary problem (HTTP ${r.status}): ${String(r.text).slice(0, 120).replace(/\s+/g, " ")}`);
+    if (i < 2) {
+      console.log(`${label}: waiting ${wait}s before try ${i + 2} of 3`);
+      await sleep(wait * 1000);
+    }
+  }
+  stop(`${label} is temporarily unavailable (HTTP ${last.status}); this is not a network mismatch, the next run will try again`);
+}
+
 async function main() {
   const phrase = (process.env.AGENT_WALLET_SEED || "").trim().split(/\s+/).join(" ");
   if (!phrase) stop("AGENT_WALLET_SEED is not set");
@@ -33,12 +55,15 @@ async function main() {
   if (!mnemonicValidate(phrase)) stop("the secret is not a valid seed phrase");
 
   // Official steps 1 and 2: check network and that grants are served.
-  const chain = (await getJson(`${FAUCET}/chain`)).json;
-  if (!chain || chain.network !== "testnet" || chain.genesisHash !== GENESIS) stop("faucet /chain is not Testnet");
-  const rpc = (await getJson(RPC, { jsonrpc: "2.0", id: 1, method: "chain_getBlockHash", params: [0] })).json;
-  if (!rpc || rpc.result !== GENESIS) stop("RPC block 0 does not match the Testnet genesis");
-  const limits = (await getJson(`${FAUCET}/limits`)).json;
-  const ok = limits && limits.network === "testnet" && limits.faucet?.status === "open"
+  const chain = (await checkJson(`${FAUCET}/chain`, null, "faucet /chain")).json;
+  if (chain.network !== "testnet" || chain.genesisHash !== GENESIS) {
+    stop(`faucet /chain is not Testnet (network=${String(chain.network)}, genesis=${String(chain.genesisHash)})`);
+  }
+  const rpc = (await checkJson(RPC, { jsonrpc: "2.0", id: 1, method: "chain_getBlockHash", params: [0] }, "RPC chain_getBlockHash")).json;
+  if (rpc.error) stop(`RPC answered with an error, not a block hash: ${JSON.stringify(rpc.error).slice(0, 200)}`);
+  if (rpc.result !== GENESIS) stop(`RPC block 0 does not match the Testnet genesis (got ${String(rpc.result)})`);
+  const limits = (await checkJson(`${FAUCET}/limits`, null, "faucet /limits")).json;
+  const ok = limits.network === "testnet" && limits.faucet?.status === "open"
     && limits.faucet?.agent?.claimPath === "/v1/testnet/agent-claims";
   if (!ok) stop("faucet /limits is not ready");
 
