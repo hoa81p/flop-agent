@@ -91,7 +91,7 @@ jobs:
 
       - name: Remember miners that failed (restored from the last run)
         if: steps.gate.outputs.skip != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: .bad-miners.json
           key: bad-miners-${{ github.run_id }}
@@ -108,6 +108,9 @@ jobs:
           MINER: ${{ inputs.miner }}
           PROMPT: ${{ vars.FLOP_PROMPT }}
           LOW_MIN_ESCROW: ${{ vars.LOW_MIN_ESCROW }}
+          AVOID_MINERS: ${{ vars.AVOID_MINERS }}
+          SLOW_SECONDS: ${{ vars.SLOW_SECONDS }}
+          SLOW_DAYS: ${{ vars.SLOW_DAYS }}
           ENDPOINT: ${{ inputs.endpoint }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -163,3 +166,10 @@ jobs:
 
           echo "No session settled in this run (network fee above the limit, or miners busy or offline). Nothing was lost beyond failed-attempt fees; the next run will try again."
           exit 0
+
+      - name: Save the failed-miner list (also when the run failed or was cancelled)
+        if: always() && steps.gate.outputs.skip != 'true' && hashFiles('.bad-miners.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .bad-miners.json
+          key: bad-miners-${{ github.run_id }}
