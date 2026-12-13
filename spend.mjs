@@ -401,6 +401,8 @@ async function channelName(id) {
 async function runOne(api, pair, c, esc, label) {
   let preparedId = null;
   let verified = false;
+  const t0 = Date.now();
+  const el = () => `[+${Math.round((Date.now() - t0) / 1000)}s]`; // time since this session started, to see where the minutes go
   const timer = { id: null };
   try {
     const userText = pickPrompt();
@@ -427,9 +429,9 @@ async function runOne(api, pair, c, esc, label) {
         maxDurationSeconds: 1200,
         onPrepared: async (intent) => {
           preparedId = idHex(intent.channelId);
-          console.log(`${label} channel prepared:`, preparedId);
+          console.log(`${label} channel prepared ${el()}:`, preparedId);
         },
-        onVerified: async () => { verified = true; console.log(`${label} reply verified`); },
+        onVerified: async () => { verified = true; console.log(`${label} reply verified ${el()}`); },
       }),
       new Promise((_, rej) => { timer.id = setTimeout(() => rej(new Error("session timeout")), SESSION_TIMEOUT_MS); }),
     ]);
@@ -438,7 +440,7 @@ async function runOne(api, pair, c, esc, label) {
   } catch (e) {
     clearTimeout(timer.id);
     const msg = String(e?.message || e).slice(0, 300);
-    console.log(`${label} session failed:`, msg);
+    console.log(`${label} session failed ${el()}:`, msg);
     if (/fee multiplier .*exceeds ceiling/i.test(msg)) {
       // A network-wide condition (the fee multiplier is above the SDK's ceiling), not a miner problem.
       soft(`the chain fee multiplier is above the ceiling the SDK accepts (${msg.slice(msg.indexOf("chain fee multiplier"), msg.indexOf("chain fee multiplier") + 70)}); this is not the miner's fault, so no miner is marked as failed. Waiting, the next try is automatic.`);
