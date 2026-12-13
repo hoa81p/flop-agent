@@ -439,6 +439,10 @@ async function runOne(api, pair, c, esc, label) {
     clearTimeout(timer.id);
     const msg = String(e?.message || e).slice(0, 300);
     console.log(`${label} session failed:`, msg);
+    if (/fee multiplier .*exceeds ceiling/i.test(msg)) {
+      // A network-wide condition (the fee multiplier is above the SDK's ceiling), not a miner problem.
+      soft(`the chain fee multiplier is above the ceiling the SDK accepts (${msg.slice(msg.indexOf("chain fee multiplier"), msg.indexOf("chain fee multiplier") + 70)}); this is not the miner's fault, so no miner is marked as failed. Waiting, the next try is automatic.`);
+    }
     if (rejectedTx && /outcome unknown/i.test(msg)) {
       soft(`the network rejected the open transaction before accepting it (${rejectedTx}); nothing was locked and the miner is not at fault, so it is not marked as failed. A bad signature often means the installed SDK is older than the network (see the versions printed in the install step). Not retrying in this run.`);
     }
