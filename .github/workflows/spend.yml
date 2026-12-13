@@ -74,6 +74,7 @@ jobs:
         run: |
           npm init -y >/dev/null
           npm install --no-audit --no-fund @polkadot/api @polkadot/keyring @polkadot/util-crypto @flop-labs/sdk
+          npm ls @flop-labs/sdk @polkadot/api --depth=0 || true
 
       - name: Collect miner candidates from public FLOP issues
         if: steps.gate.outputs.skip != 'true'
@@ -106,6 +107,7 @@ jobs:
           MAX_OPEN_FEE: ${{ inputs.max_fee || '1.3' }}
           MINER: ${{ inputs.miner }}
           PROMPT: ${{ vars.FLOP_PROMPT }}
+          LOW_MIN_ESCROW: ${{ vars.LOW_MIN_ESCROW }}
           ENDPOINT: ${{ inputs.endpoint }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -127,9 +129,10 @@ jobs:
             code=${PIPESTATUS[0]}
             if [ "$SEND" != "true" ]; then break; fi
             if [ "$code" = "0" ] && grep -q '^SPEND OK' out.txt; then success=1; break; fi
-            if grep -qE 'outcome unknown|retain the original intent' out.txt; then unknown=1; break; fi
+            if grep -qE '^STOP: open outcome unknown' out.txt; then unknown=1; break; fi
             if grep -q 'not enough free FLOP' out.txt; then nofunds=1; break; fi
             if grep -q 'fee burn limit reached' out.txt; then break; fi
+            if grep -q 'rejected the open transaction' out.txt; then break; fi
             if grep -qE 'cannot read the network open fee|above the limit' out.txt; then break; fi
             attempt=$((attempt+1))
             if [ "$attempt" -le "$max_attempts" ]; then sleep 120; fi
