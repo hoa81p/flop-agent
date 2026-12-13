@@ -39,6 +39,19 @@ const T0 = Date.now();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const stop = (m) => { console.error("STOP: " + m); process.exit(1); };
 const soft = (m) => { console.log("SOFT STOP: " + m); process.exit(0); };
+// The polkadot-js library logs "1010: Invalid Transaction: ..." when the network refuses a transaction before accepting it.
+// Remember the last such line, so a rejected open (nothing locked) is not mistaken for an unknown outcome.
+let rejectedTx = null;
+for (const k of ["error", "warn", "log"]) {
+  const orig = console[k].bind(console);
+  console[k] = (...a) => {
+    try {
+      const m = a.map(String).join(" ").match(/1010: Invalid Transaction: [^\n]*/);
+      if (m) rejectedTx = m[0].slice(0, 120);
+    } catch {}
+    orig(...a);
+  };
+}
 const hex = (u8) => Buffer.from(u8).toString("hex");
 const idHex = (x) => (typeof x === "string" ? x.replace(/^0x/, "") : hex(x));
 const fmt = (w) => (Number(w / 10_000_000_000_000n) / 100000).toFixed(5);
@@ -118,7 +131,7 @@ const reserveFor = (fee) => ((fee === null ? MAX_FEE : fee) * 3n) / 2n + EXTRA_R
 // set LOW_BALANCE_BELOW (for example 1) to use a fixed limit instead.
 const LOW_BELOW = process.env.LOW_BALANCE_BELOW ? parseFlop(process.env.LOW_BALANCE_BELOW.trim()) : null;
 const LOW_RESERVE = parseFlop("0.2");
-const LOW_MIN = parseFlop((process.env.LOW_MIN_ESCROW || "0.05").trim()); // smallest escrow worth opening in this mode
+const LOW_MIN = parseFlop((process.env.LOW_MIN_ESCROW || "0.8").trim()); // smallest escrow worth opening in this mode
 
 async function connect() {
   const provider = new WsProvider(RPC_WS, 2500, {}, 20000);
@@ -426,6 +439,9 @@ async function runOne(api, pair, c, esc, label) {
     clearTimeout(timer.id);
     const msg = String(e?.message || e).slice(0, 300);
     console.log(`${label} session failed:`, msg);
+    if (rejectedTx && /outcome unknown/i.test(msg)) {
+      soft(`the network rejected the open transaction before accepting it (${rejectedTx}); nothing was locked and the miner is not at fault, so it is not marked as failed. A bad signature often means the installed SDK is older than the network (see the versions printed in the install step). Not retrying in this run.`);
+    }
     if (msg === "session timeout") stop(`open outcome unknown; session timed out${preparedId ? " (channel " + preparedId + ")" : " before a channel was prepared"}; not retrying. Check the explorer before running again.`);
     if (/outcome unknown/i.test(msg)) {
       // The connection may simply have dropped. Read the channel on a fresh connection instead of giving up.
