@@ -97,21 +97,31 @@ const pickPrompt = () => {
   return PROMPTS[Math.floor(Math.random() * PROMPTS.length)];
 };
 
-// Miners whose paid session failed are remembered between runs (the workflow restores and saves this file).
+// Miners that failed or were slow are remembered between runs (the workflow restores and saves this file).
+//  - kind "fail": a failed session, skipped for BAD_HOURS (default 6) hours
+//  - kind "slow": no acknowledgement, or a reply slower than SLOW_SECONDS (default 180) seconds, skipped for SLOW_DAYS (default 3) days
 const BAD_FILE = ".bad-miners.json";
 const BAD_MS = Number(process.env.BAD_HOURS || 6) * 3600 * 1000;
+const SLOW_MS = Number(process.env.SLOW_DAYS || 3) * 86400 * 1000;
+const SLOW_SECS = Number(process.env.SLOW_SECONDS || 180);
 const badKey = (c) => c.miner + "|" + c.endpoint;
+const ttlOf = (e) => (e.kind === "slow" ? SLOW_MS : BAD_MS);
 function loadBad() {
   try {
     const raw = JSON.parse(readFileSync(BAD_FILE, "utf8"));
     const out = {};
-    for (const [k, t] of Object.entries(raw || {})) if (Date.now() - Number(t) < BAD_MS) out[k] = Number(t);
+    for (const [k, v] of Object.entries(raw || {})) {
+      const e = typeof v === "number" ? { t: v, kind: "fail" } : v; // the first version stored a plain time
+      if (e && Number(e.t) && Date.now() - Number(e.t) < ttlOf(e)) out[k] = e;
+    }
     return out;
   } catch { return {}; }
 }
-function markBad(c) {
+function markBad(c, kind = "fail", secs = null) {
   const b = loadBad();
-  b[badKey(c)] = Date.now();
+  const prev = b[badKey(c)];
+  if (prev && prev.kind === "slow" && kind === "fail") return; // keep the longer memory
+  b[badKey(c)] = { t: Date.now(), kind, secs };
   try { writeFileSync(BAD_FILE, JSON.stringify(b)); } catch {}
 }
 
@@ -327,7 +337,8 @@ async function rank(c) {
   if (j.isActive === false || j.blacklisted === true) return null;
   const now = Date.now();
   const cutoff = now - 6 * 3600 * 1000;
-  const sessions = (j?.work?.recentSessions || []).filter((s) => {
+  const allSessions = j?.work?.recentSessions || [];
+  const sessions = allSessions.filter((s) => {
     const t = Date.parse(s.updatedAt || s.openedAt || "");
     return Number.isNaN(t) || t >= cutoff;
   });
@@ -346,7 +357,15 @@ async function rank(c) {
   const es = paidS.map((s) => { try { return BigInt(String(s.escrow).split(".")[0]); } catch { return null; } })
     .filter((x) => x !== null);
   if (es.length) minEscrow = es.reduce((a, b) => (a < b ? a : b));
-  return { ...c, paid: paidS.length, bad, ratio, ageMin, minEscrow, score: paidS.length * ratio };
+  // For the log: how many sessions the explorer lists and how far back they go (shows if failed ones can fall out of the list)
+  let oldest = now;
+  for (const s of allSessions) {
+    const t = Date.parse(s.updatedAt || s.openedAt || "");
+    if (!Number.isNaN(t) && t < oldest) oldest = t;
+  }
+  const seen = allSessions.length;
+  const spanH = ((now - oldest) / 3600000).toFixed(1);
+  return { ...c, paid: paidS.length, bad, ratio, ageMin, minEscrow, seen, spanH, score: paidS.length * ratio };
 }
 
 async function proof(c) {
@@ -401,6 +420,7 @@ async function channelName(id) {
 async function runOne(api, pair, c, esc, label) {
   let preparedId = null;
   let verified = false;
+  let verifiedSecs = null;
   const t0 = Date.now();
   const el = () => `[+${Math.round((Date.now() - t0) / 1000)}s]`; // time since this session started, to see where the minutes go
   const timer = { id: null };
@@ -431,12 +451,12 @@ async function runOne(api, pair, c, esc, label) {
           preparedId = idHex(intent.channelId);
           console.log(`${label} channel prepared ${el()}:`, preparedId);
         },
-        onVerified: async () => { verified = true; console.log(`${label} reply verified ${el()}`); },
+        onVerified: async () => { verified = true; verifiedSecs = Math.round((Date.now() - t0) / 1000); console.log(`${label} reply verified ${el()}`); },
       }),
       new Promise((_, rej) => { timer.id = setTimeout(() => rej(new Error("session timeout")), SESSION_TIMEOUT_MS); }),
     ]);
     clearTimeout(timer.id);
-    return { ok: true, result };
+    return { ok: true, result, verifiedSecs };
   } catch (e) {
     clearTimeout(timer.id);
     const msg = String(e?.message || e).slice(0, 300);
@@ -473,9 +493,9 @@ async function runOne(api, pair, c, esc, label) {
       console.log("channel check result:", r);
       if (r === "gone" && verified) {
         console.log("the channel is closed and the reply was verified before the connection dropped, so the session counts as paid");
-        return { ok: true, result: { channelId: cid, settleTx: "(settled while reconnecting)", reply: "(reply verified before the connection dropped)" } };
+        return { ok: true, verifiedSecs, result: { channelId: cid, settleTx: "(settled while reconnecting)", reply: "(reply verified before the connection dropped)" } };
       }
-      return { ok: false, msg };
+      return { ok: false, msg, verifiedSecs };
     }
     if (/recovery failed/i.test(msg)) {
       if (!preparedId) stop("open outcome unknown; on-chain recovery failed and no channel id was captured; run the recover workflow with the channel id from the log.");
@@ -484,7 +504,7 @@ async function runOne(api, pair, c, esc, label) {
       if (r === "failed") stop(`open outcome unknown; on-chain recovery failed (channel ${preparedId}); escrow may still be locked. Run the recover workflow with this channel id before spending again.`);
       console.log("refund result:", r);
     }
-    return { ok: false, msg };
+    return { ok: false, msg, verifiedSecs };
   }
 }
 
@@ -590,9 +610,13 @@ async function main() {
     const rest = proven.filter((c) => !fresh(c));
     list = [...shuffle(good.slice(0, 12)), ...good.slice(12), ...rest];
     const bad0 = loadBad();
+    // Miners to avoid by hand: the AVOID_MINERS variable, addresses or their first 6+ characters, separated by commas or spaces.
+    const avoid = (process.env.AVOID_MINERS || "").split(/[\s,]+/).filter((x) => x.length >= 6);
+    const okMiner = (c) => !bad0[badKey(c)] && !avoid.some((p) => c.miner.startsWith(p));
+    if (avoid.length) console.log(`avoiding ${avoid.length} miner(s) listed in AVOID_MINERS`);
     const nBad0 = list.length;
-    list = list.filter((c) => !bad0[badKey(c)]);
-    if (nBad0 !== list.length) console.log(`skipping ${nBad0 - list.length} miner(s) that failed in the last ${BAD_MS / 3600000} hours`);
+    list = list.filter(okMiner);
+    if (nBad0 !== list.length) console.log(`skipping ${nBad0 - list.length} miner(s) remembered as failed (last ${BAD_MS / 3600000} hours) or slow (last ${SLOW_MS / 86400000} days)`);
     // b) only when none of them is ready: look at the other candidates
     if (!list.length) {
       outside = true;
@@ -601,13 +625,13 @@ async function main() {
       const others = shuffle(found.filter((c) => !seen.has(c.miner + "|" + c.endpoint))).slice(0, 40);
       const po = (await pool(others, 4, proof)).filter(Boolean);
       list = po.map((c) => ({ ...c, paid: 0, bad: 0, ratio: 0, ageMin: 9999, minEscrow: 0n, score: 0 }))
-        .filter((c) => !bad0[badKey(c)]);
+        .filter(okMiner);
     }
   }
   console.log(outside ? "source: other candidates (no recent settled payment)" : "source: miners with recent settled payments");
   console.log("miners ready with a working info-proof:", list.length);
   for (const c of list.slice(0, 8)) {
-    console.log(`candidate ${c.miner.slice(0, 8)}... ${new URL(c.endpoint).hostname} model=${c.slug} paid6h=${c.paid} ok=${Number(c.ratio).toFixed(2)} lastPaid=${Math.round(c.ageMin)}m`);
+    console.log(`candidate ${c.miner.slice(0, 8)}... ${new URL(c.endpoint).hostname} model=${c.slug} paid6h=${c.paid} ok=${Number(c.ratio).toFixed(2)} lastPaid=${Math.round(c.ageMin)}m seen=${c.seen ?? "?"} span=${c.spanH ?? "?"}h bad=${c.bad ?? 0}`);
   }
   if (!list.length) soft("no verified miner found right now; try again later");
 
@@ -672,6 +696,10 @@ async function main() {
     console.log(`miner ${tries} of ${MAX_TRIES}: ${c.miner.slice(0, 8)}... at ${new URL(c.endpoint).hostname} (model ${c.slug}); open fee ${fmt(fee)} FLOP; escrow ${fmt(esc)} FLOP`);
     const m = await runOne(api, pair, c, esc, "main");
     if (m.ok) {
+      if (m.verifiedSecs != null && m.verifiedSecs > SLOW_SECS) {
+        markBad(c, "slow", m.verifiedSecs);
+        console.log(`this miner needed ${m.verifiedSecs}s for the reply (more than ${SLOW_SECS}s): remembered as slow for ${SLOW_MS / 86400000} days`);
+      }
       console.log("SPEND OK");
       console.log("miner:", c.miner);
       console.log("spent FLOP:", fmt(esc));
@@ -684,8 +712,11 @@ async function main() {
     if (m.noBlame) {
       console.log("not remembering this miner as failed");
     } else {
-      markBad(c);
-      console.log(`remembering ${c.miner.slice(0, 8)}... as failed for ${BAD_MS / 3600000} hours`);
+      const slow = (m.verifiedSecs != null && m.verifiedSecs > SLOW_SECS) || /acknowledg/i.test(String(m.msg || ""));
+      markBad(c, slow ? "slow" : "fail", m.verifiedSecs);
+      console.log(slow
+        ? `remembering ${c.miner.slice(0, 8)}... as slow (no acknowledgement or too late) for ${SLOW_MS / 86400000} days`
+        : `remembering ${c.miner.slice(0, 8)}... as failed for ${BAD_MS / 3600000} hours`);
     }
     await sleep(5000);
   }
