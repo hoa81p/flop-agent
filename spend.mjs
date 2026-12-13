@@ -444,7 +444,11 @@ async function runOne(api, pair, c, esc, label) {
       soft(`the chain fee multiplier is above the ceiling the SDK accepts (${msg.slice(msg.indexOf("chain fee multiplier"), msg.indexOf("chain fee multiplier") + 70)}); this is not the miner's fault, so no miner is marked as failed. Waiting, the next try is automatic.`);
     }
     if (rejectedTx && /outcome unknown/i.test(msg)) {
-      soft(`the network rejected the open transaction before accepting it (${rejectedTx}); nothing was locked and the miner is not at fault, so it is not marked as failed. A bad signature often means the installed SDK is older than the network (see the versions printed in the install step). Not retrying in this run.`);
+      // The network refused the transaction before accepting it: nothing was locked, and it is not the miner's fault.
+      // It can happen once and then work on the next try (a log showed that), so carry on with the next miner.
+      console.log(`the network rejected the open transaction before accepting it (${rejectedTx}); nothing was locked; the miner is not marked as failed`);
+      rejectedTx = null;
+      return { ok: false, msg, noBlame: true };
     }
     if (msg === "session timeout") stop(`open outcome unknown; session timed out${preparedId ? " (channel " + preparedId + ")" : " before a channel was prepared"}; not retrying. Check the explorer before running again.`);
     if (/outcome unknown/i.test(msg)) {
@@ -675,8 +679,12 @@ async function main() {
       try { await api.disconnect(); } catch {}
       process.exit(0);
     }
-    markBad(c);
-    console.log(`remembering ${c.miner.slice(0, 8)}... as failed for ${BAD_MS / 3600000} hours`);
+    if (m.noBlame) {
+      console.log("not remembering this miner as failed");
+    } else {
+      markBad(c);
+      console.log(`remembering ${c.miner.slice(0, 8)}... as failed for ${BAD_MS / 3600000} hours`);
+    }
     await sleep(5000);
   }
   soft("no miner completed a paid session in this run; will try again");
