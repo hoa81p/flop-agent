@@ -16,7 +16,7 @@ on:
         required: true
         default: "0"
       auto:
-        description: "true when started by a timer (applies the 23-hour rest and the stopped-issue rule)"
+        description: "true when started by a timer or by the spend run (applies the daily claim limit and the stopped-issue rule)"
         required: false
         default: "false"
 
@@ -48,16 +48,24 @@ jobs:
             done
           fi
 
-      - name: Gate (scheduled and timer runs only)
+      - name: Gate (scheduled and automatic runs only)
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
           AUTO: ${{ inputs.auto }}
+          MAX_CLAIMS_PER_DAY: ${{ vars.MAX_CLAIMS_PER_DAY }}
         run: |
           skip=false
           if [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "$AUTO" = "true" ]; then
-            sent=$(gh issue list --state all --search 'in:title "Testnet claim sent"' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
-            if [ -n "$sent" ] && [ "$(date -u -d "$sent" +%s)" -gt "$(date -u -d '23 hours ago' +%s)" ]; then
+            # Daily claim counter: claims may follow each other freely until the day's limit (100 by default) is reached;
+            # only then the agent rests for 24 hours counted from the last claim.
+            limit="${MAX_CLAIMS_PER_DAY:-100}"
+            since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+            today=$(gh issue list --state all --search "in:title \"Testnet claim sent\" created:>=$since" --limit 300 --json number --jq length)
+            newest=$(gh issue list --state all --search 'in:title "Testnet claim sent" sort:created-desc' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
+            echo "claims in the last 24 hours: ${today:-0} of $limit"
+            if [ "${today:-0}" -ge "$limit" ] && [ -n "$newest" ] && [ "$(date -u -d "$newest" +%s)" -gt "$(date -u -d '24 hours ago' +%s)" ]; then
+              echo "daily claim limit reached: resting until 24 hours after the last claim ($newest)"
               skip=true
             fi
             stopped=$(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq length)
@@ -78,12 +86,6 @@ jobs:
         run: |
           npm init -y >/dev/null
           npm install --no-audit --no-fund --before="$(date -u -d '14 days ago' +%Y-%m-%d)" @polkadot/keyring @polkadot/util @polkadot/util-crypto
-
-      - name: Let one nonce be reused across retries
-        if: steps.gate.outputs.skip != 'true'
-        run: |
-          sed -i 's/const nonce = String(Date.now());/const nonce = process.env.NONCE || String(Date.now());/' claim.mjs
-          grep -c 'process.env.NONCE' claim.mjs
 
       - name: Run claim
         if: steps.gate.outputs.skip != 'true'
