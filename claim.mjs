@@ -85,7 +85,8 @@ async function main() {
   // Wallet address (SS58 prefix 42) from the seed. The seed is never printed.
   const pair = new Keyring({ type: "sr25519", ss58Format: 42 }).addFromMnemonic(phrase);
   const address = pair.address;
-  const nonce = String(Date.now());
+  // The workflow sets NONCE once, so the same nonce is reused by every retry of one claim (a retry cannot become a second claim).
+  const nonce = process.env.NONCE || String(Date.now());
   const message = `flop-faucet-agent/v1|${GENESIS}|${address}|${nonce}`;
   console.log("Wallet address:", address);
   console.log("Message to sign:", message);
@@ -101,6 +102,7 @@ async function main() {
   console.log("HTTP", r.status);
   console.log(r.json ? JSON.stringify(r.json, null, 2) : r.text.slice(0, 500));
   if (r.status < 200 || r.status >= 300) process.exit(1);
+  console.log("CLAIM OK");
 }
 
 main().catch((e) => stop(String(e && e.message ? e.message : e)));
