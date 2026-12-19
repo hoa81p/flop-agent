@@ -12,9 +12,9 @@ on:
         type: choice
         options: ["false", "true"]
       max_flop:
-        description: "FLOP to pay in one session, or the word all (whole balance minus the fee reserve)"
+        description: "CEILING of the escrow per session (10 by default; the word all also means 10). The agent pays what the chosen miner asks, never more than this"
         required: true
-        default: "all"
+        default: "10"
       max_fee:
         description: "Highest network fee (FLOP) accepted for opening a channel; above it the run skips"
         required: true
@@ -35,6 +35,7 @@ on:
 permissions:
   contents: read
   issues: write
+  actions: write
 
 # Never let two spend runs overlap (two channels opened at once would lock FLOP twice)
 concurrency:
@@ -44,7 +45,7 @@ concurrency:
 jobs:
   spend:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
@@ -80,9 +81,10 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          EXTRA_MINER_ISSUES: ${{ vars.EXTRA_MINER_ISSUES }}
         run: |
           : > comments.txt
-          for n in 1884 1338; do
+          for n in 1884 1338 $EXTRA_MINER_ISSUES; do
             gh api "repos/flop-labs/network/issues/$n" --jq '.body // ""' >> comments.txt || true
             echo "=====COMMENT=====" >> comments.txt
             gh api --paginate "repos/flop-labs/network/issues/$n/comments" --jq '.[] | .body + "\n=====COMMENT====="' >> comments.txt || true
@@ -98,74 +100,153 @@ jobs:
           restore-keys: |
             bad-miners-
 
-      - name: Spend the whole balance (up to three sessions, three miners each)
+      - name: Spend in a loop (passes of up to two healthy miners, largest model first; one job for about 5 hours)
         if: steps.gate.outputs.skip != 'true'
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
           SEND: ${{ (github.event_name == 'schedule' || inputs.auto == 'true') && 'true' || inputs.send }}
-          MAX_FLOP: ${{ inputs.max_flop || 'all' }}
+          MAX_FLOP: ${{ (inputs.max_flop == 'all' || inputs.max_flop == '') && '10' || inputs.max_flop }}
           MAX_OPEN_FEE: ${{ inputs.max_fee || '1.3' }}
           MINER: ${{ inputs.miner }}
           PROMPT: ${{ vars.FLOP_PROMPT }}
           LOW_MIN_ESCROW: ${{ vars.LOW_MIN_ESCROW }}
           AVOID_MINERS: ${{ vars.AVOID_MINERS }}
+          RESERVE_FLOP: ${{ vars.RESERVE_FLOP }}
+          MAX_FEE_MULTIPLIER: ${{ vars.MAX_FEE_MULTIPLIER }}
+          RECOVERY_SAFETY: ${{ vars.RECOVERY_SAFETY }}
+          MAX_DURATION_SEC: ${{ vars.MAX_DURATION_SEC }}
+          MAX_CHAIN_PER_DAY: ${{ vars.MAX_CHAIN_PER_DAY }}
           SLOW_SECONDS: ${{ vars.SLOW_SECONDS }}
           SLOW_DAYS: ${{ vars.SLOW_DAYS }}
           ENDPOINT: ${{ inputs.endpoint }}
           GH_TOKEN: ${{ github.token }}
+          LOOP_MAX_SEC: ${{ vars.LOOP_MAX_SEC }}
+          MAX_FAIL_PASSES: ${{ vars.MAX_FAIL_PASSES }}
+          OPEN_VIA: ${{ vars.OPEN_VIA }}
+          INDEXER_URLS: ${{ vars.INDEXER_URLS }}
+          MAX_TOKENS: ${{ vars.MAX_TOKENS }}
+          HEALTHY_RATIO: ${{ vars.HEALTHY_RATIO }}
+          HEALTHY_MIN_PAID: ${{ vars.HEALTHY_MIN_PAID }}
         run: |
           set +e
-          max_attempts=3
-          attempt=1
-          success=0
-          unknown=0
-          nofunds=0
-          code=0
+          # ONE job runs pass after pass (each pass = up to 2 miners, largest healthy model first) for about 5 hours, then hands over.
+          # A channel that needs minutes for its refund is kept and refunded by a later pass (nobody idles); the last step waits for the rest.
+          LOOP_SEC="${LOOP_MAX_SEC:-18000}"
+          limit="${MAX_CHAIN_PER_DAY:-100}"
+          MAXF="${MAX_FAIL_PASSES:-8}"   # failing passes in a row before this job hands over to a fresh one
           start=$(date +%s)
-          while [ "$attempt" -le "$max_attempts" ]; do
-            if [ "$attempt" -gt 1 ] && [ $(( $(date +%s) - start )) -gt 4200 ]; then
-              echo "time budget of this run is used; the next run will try again"
+          : > handoff.txt
+          oks=0; unknown=0; nofunds=0; burn=0; fails=0; passes=0; code=0
+          while true; do
+            remaining=$(( LOOP_SEC - ( $(date +%s) - start ) ))
+            if [ "$SEND" = "true" ] && [ "$passes" -gt 0 ] && [ "$remaining" -le 0 ]; then
+              echo "loop time used ($LOOP_SEC s): handing over"
               break
             fi
-            echo "=== session $attempt of $max_attempts"
-            node spend.mjs 2>&1 | tee out.txt
+            passes=$((passes+1))
+            echo "=== pass $passes (about $(( remaining / 60 )) min of loop time left)"
+            rm -f .spend-state.json   # the fee-burn budget starts fresh in every pass (escrow that is locked or already paid is not a burned fee)
+            REFUND_NOWAIT=1 node spend.mjs 2>&1 | tee out.txt
             code=${PIPESTATUS[0]}
-            if [ "$SEND" != "true" ]; then break; fi
-            if [ "$code" = "0" ] && grep -q '^SPEND OK' out.txt; then success=1; break; fi
-            if grep -qE '^STOP: open outcome unknown' out.txt; then unknown=1; break; fi
+            if [ "$SEND" != "true" ]; then exit $code; fi
+
+            grep '^UNRESOLVED CHANNELS:' out.txt | grep -oE '0x[0-9a-fA-F]{64}' | tr 'A-FX' 'a-fx' >> handoff.txt
+
+            if [ "$code" = "0" ] && grep -q '^SPEND OK' out.txt; then
+              oks=$((oks+1)); fails=0
+              gh issue create --title "Testnet spend sent" --body "A paid session settled (escrow ceiling: $MAX_FLOP). Pass $passes of this run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+              for n in $(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq '.[].number'); do
+                gh issue close "$n" --comment "A paid session settled, so the agent may claim again."
+              done
+              since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+              today=$(gh issue list --state all --search "in:title \"Testnet spend sent\" created:>=$since" --limit 100 --json number --jq length)
+              if [ "${today:-0}" -gt "$limit" ]; then
+                echo "limit reached ($today spends in 24 hours, limit $limit): handing over"
+                break
+              fi
+              continue
+            fi
+            fails=$((fails+1))
+            if grep -qE '^STOP: open outcome unknown' out.txt; then unknown=1; cp out.txt unknown.txt; break; fi
             if grep -q 'not enough free FLOP' out.txt; then nofunds=1; break; fi
-            if grep -q 'fee burn limit reached' out.txt; then break; fi
-            if grep -qE 'cannot read the network open fee|above the limit' out.txt; then break; fi
-            attempt=$((attempt+1))
-            if [ "$attempt" -le "$max_attempts" ]; then sleep 120; fi
+            if grep -q 'fee burn limit reached' out.txt; then
+              echo "this pass reached its fee burn limit; the next pass starts with a new budget"
+              if [ "$fails" -ge "$MAXF" ]; then break; fi
+              sleep 60
+              continue
+            fi
+            # the network is too expensive right now: wait here (nothing is lost) instead of burning fees on sessions that fail
+            if grep -qE 'fee multiplier is above the ceiling|cannot read the network open fee|above the limit' out.txt; then
+              echo "network fee too high: waiting 10 minutes inside this run"
+              sleep 600
+              fails=0
+              continue
+            fi
+            if [ "$fails" -ge "$MAXF" ]; then
+              echo "$MAXF passes in a row without a settled session: handing over"
+              break
+            fi
+            sleep 30
           done
 
-          if [ "$SEND" != "true" ]; then
-            exit $code
-          fi
+          # last step of the job: refund every channel still waiting for the chain (waits as long as needed, nothing else runs)
+          echo "=== final refund of the pending channels"
+          DRAIN_ONLY=1 node spend.mjs 2>&1 | tee drain.txt
+          grep '^UNRESOLVED CHANNELS:' drain.txt | grep -oE '0x[0-9a-fA-F]{64}' | tr 'A-FX' 'a-fx' >> handoff.txt
+          rm -f .pending-channels.json
 
-          if [ "$success" = "1" ]; then
-            gh issue create --title "Testnet spend sent" --body "A paid session settled (escrow: $MAX_FLOP). See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-            # give the faucet's indexer time to see the settled spend, then let the claim agent go
-            sleep 300
-            for n in $(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq '.[].number'); do
-              gh issue close "$n" --comment "A paid session settled, so the agent may claim again."
-            done
-            exit 0
+          # ONE recover run for every channel that could not be refunded here (any reason)
+          ids=$(sort -u handoff.txt | tr '\n' ' ')
+          rm -f handoff.txt
+          if [ -n "$(printf '%s' "$ids" | tr -d ' ')" ]; then
+            gh workflow run recover.yml -f channel="$ids" -f send=true -f auto=true
           fi
 
           if [ "$unknown" = "1" ]; then
-            gh issue create --title "Testnet spend stopped" --body "A channel was opened but its outcome is unknown. Do not retry blindly. Find the channel id in the run log, run the recover workflow with it, then close this issue to let automatic spends resume. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            ch=$(grep -oE '0x[0-9a-fA-F]{64}' unknown.txt | tail -1 | tr 'A-FX' 'a-fx')
+            gh issue create --title "Testnet spend stopped" --body "A channel was opened but its outcome is unknown or it could not be refunded. Channel: ${ch:-not captured}. The recover workflow starts by itself, tries again every 3 hours when the wallet cannot pay the fee yet, and when the channel is cleared it closes this issue and starts spending again. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            if [ -n "$ch" ]; then
+              gh workflow run recover.yml -f channel="$ch" -f send=true -f auto=true
+            fi
             exit 1
           fi
 
           if [ "$nofunds" = "1" ]; then
-            echo "Not enough free FLOP right now (the balance must cover the minimum escrow plus the fee reserve). Waiting for the next faucet grant."
+            echo "Not enough free FLOP left (the balance must cover the minimum escrow plus the fee reserve). Asking the claim agent for the next faucet grant."
+            gh workflow run claim.yml -f send=true -f auto=true -f wait_minutes=5
             exit 0
           fi
 
-          echo "No session settled in this run (network fee above the limit, or miners busy or offline). Nothing was lost beyond failed-attempt fees; the next run will try again."
+          if [ "$burn" = "1" ]; then
+            echo "daily fee burn limit reached: not starting another run now; the timer will start the next one"
+            exit 0
+          fi
+
+          # the loop ended by time (or after repeated failures): start the next run at once, it continues without a gap
+          since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          today=$(gh issue list --state all --search "in:title \"Testnet spend sent\" created:>=$since" --limit 100 --json number --jq length)
+          if [ "${today:-0}" -gt "$limit" ]; then
+            echo "limit reached ($today spends in 24 hours, limit $limit); the next run starts on its own schedule"
+            exit 0
+          fi
+          recent=$(gh run list --workflow spend.yml --limit 100 --json createdAt --jq '[.[] | select((.createdAt|fromdateiso8601) > (now-7200))] | length')
+          if [ "${recent:-0}" -gt 20 ]; then
+            echo "already ${recent} spend runs in the last 2 hours: not starting another one now; the timer will start the next one"
+            exit 0
+          fi
+          gh workflow run spend.yml -f send=true -f auto=true -f max_flop=all
           exit 0
+
+      - name: Safety net - hand left channels to recover (also when the run was cancelled or timed out)
+        if: always() && steps.gate.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ids=$(cat .pending-channels.json handoff.txt 2>/dev/null | grep -oE '0x[0-9a-fA-F]{64}' | tr 'A-FX' 'a-fx' | sort -u | tr '\n' ' ')
+          if [ -n "$(printf '%s' "$ids" | tr -d ' ')" ]; then
+            echo "channels left behind: $ids"
+            gh workflow run recover.yml -f channel="$ids" -f send=true -f auto=true
+          fi
 
       - name: Save the failed-miner list (also when the run failed or was cancelled)
         if: always() && steps.gate.outputs.skip != 'true' && hashFiles('.bad-miners.json') != ''
