@@ -2,7 +2,8 @@ name: FLOP Testnet agent claim
 
 on:
   schedule:
-    - cron: "7 */6 * * *"
+    # A check costs about one billed minute when it skips (GitHub rounds a job up to a full minute); use "*/20" on a public repo
+    - cron: "7 * * * *"
   workflow_dispatch:
     inputs:
       send:
@@ -16,7 +17,11 @@ on:
         required: true
         default: "0"
       auto:
-        description: "true when started by a timer or by the spend run (applies the daily claim limit and the stopped-issue rule)"
+        description: "true when started by a timer or by the spend run (applies the stopped-issue rule)"
+        required: false
+        default: "false"
+      ignore_rest:
+        description: "true = claim even though the claim memory says the daily limit was reached (the faucet may still refuse)"
         required: false
         default: "false"
 
@@ -32,18 +37,29 @@ concurrency:
 jobs:
   claim:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+
+      - name: Remember the claim history (restored from the last run)
+        uses: actions/cache/restore@v4
+        with:
+          path: .claim-memory.json
+          key: claim-memory-${{ github.run_id }}
+          restore-keys: |
+            claim-memory-
 
       - name: Reopen claiming when a spend settled after the last claim
         env:
           GH_TOKEN: ${{ github.token }}
+          AUTO: ${{ inputs.auto }}
         run: |
+          age=900
+          if [ "$AUTO" = "true" ] && [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then age=0; fi
           last_claim=$(gh issue list --state all --search 'in:title "Testnet claim sent" sort:created-desc' --limit 1 --json createdAt --jq '.[0].createdAt // "1970-01-01T00:00:00Z"')
           last_spend=$(gh issue list --state all --search 'in:title "Testnet spend sent" sort:created-desc' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
           if [ -n "$last_spend" ] && [ "$(date -u -d "$last_spend" +%s)" -gt "$(date -u -d "$last_claim" +%s)" ]; then
-            for n in $(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number,createdAt --jq '.[] | select((.createdAt|fromdateiso8601) < (now - 10800)) | .number'); do
+            for n in $(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number,createdAt --jq ".[] | select((.createdAt|fromdateiso8601) < (now - $age)) | .number"); do
               gh issue close "$n" --comment "Auto-closed: a spend settled after the last claim, so the claim agent may try again."
             done
           fi
@@ -53,28 +69,45 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           AUTO: ${{ inputs.auto }}
-          MAX_CLAIMS_PER_DAY: ${{ vars.MAX_CLAIMS_PER_DAY }}
         run: |
           skip=false
+          reason=""
           if [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "$AUTO" = "true" ]; then
-            # Daily claim counter: claims may follow each other freely until the day's limit (100 by default) is reached;
-            # only then the agent rests for 24 hours counted from the last claim.
-            limit="${MAX_CLAIMS_PER_DAY:-100}"
-            since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
-            today=$(gh issue list --state all --search "in:title \"Testnet claim sent\" created:>=$since" --limit 300 --json number --jq length)
-            newest=$(gh issue list --state all --search 'in:title "Testnet claim sent" sort:created-desc' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
-            echo "claims in the last 24 hours: ${today:-0} of $limit"
-            if [ "${today:-0}" -ge "$limit" ] && [ -n "$newest" ] && [ "$(date -u -d "$newest" +%s)" -gt "$(date -u -d '24 hours ago' +%s)" ]; then
-              echo "daily claim limit reached: resting until 24 hours after the last claim ($newest)"
-              skip=true
-            fi
             stopped=$(gh issue list --state open --search 'in:title "Testnet claim stopped"' --json number --jq length)
             if [ "$stopped" != "0" ]; then
-              skip=true
+              skip=true; reason="a 'Testnet claim stopped' issue is open"
+            fi
+            # resting after the daily limit (claim memory)
+            if [ "$skip" = "false" ] && [ -f .claim-memory.json ]; then
+              resume=$(jq -r '.resumeAt // 0 | floor' .claim-memory.json 2>/dev/null || echo 0)
+              if [ "${resume:-0}" -gt "$(( $(date +%s) * 1000 ))" ]; then
+                skip=true; reason="resting until $(date -u -d "@$(( resume / 1000 ))" +%FT%TZ) (claim memory)"
+              fi
+            fi
+            if [ "$skip" = "false" ] && [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+              # the timer only claims when the faucet serves grants
+              lim=$(curl -fsS -m 20 -A flop-testnet-agent/1.0 https://faucet.flop.network/limits 2>/dev/null || true)
+              status=$(jq -r '.faucet.status // empty' <<< "$lim" 2>/dev/null || true)
+              nextfree=$(jq -r '.faucet.dailyCap.nextFreeAt // empty' <<< "$lim" 2>/dev/null || true)
+              if [ -n "$status" ] && [ "$status" != "open" ] && [ "$status" != "low_balance" ]; then
+                skip=true; reason="the faucet status is $status"
+              elif [ -n "$nextfree" ] && [ "$(date -u -d "$nextfree" +%s 2>/dev/null || echo 0)" -gt "$(date +%s)" ]; then
+                skip=true; reason="the shared daily cap is used up until $nextfree"
+              fi
+            fi
+            if [ "$skip" = "false" ] && [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+              # the next grant needs a finalized spend of the last one: claim again only after a spend settled
+              last_claim=$(gh issue list --state all --search 'in:title "Testnet claim sent"' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
+              if [ -n "$last_claim" ]; then
+                last_spend=$(gh issue list --state all --search 'in:title "Testnet spend sent"' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
+                if [ -z "$last_spend" ] || [ "$(date -u -d "$last_spend" +%s)" -le "$(date -u -d "$last_claim" +%s)" ]; then
+                  skip=true; reason="no spend settled since the last claim"
+                fi
+              fi
             fi
           fi
           echo "skip=$skip" >> "$GITHUB_OUTPUT"
-          echo "skip=$skip"
+          echo "skip=$skip ${reason:+($reason)}"
 
       - uses: actions/setup-node@v4
         if: steps.gate.outputs.skip != 'true'
@@ -87,36 +120,47 @@ jobs:
           npm init -y >/dev/null
           npm install --no-audit --no-fund --before="$(date -u -d '14 days ago' +%Y-%m-%d)" @polkadot/keyring @polkadot/util @polkadot/util-crypto
 
+      - name: Let one nonce be reused across retries
+        if: steps.gate.outputs.skip != 'true'
+        run: |
+          sed -i 's/const nonce = String(Date.now());/const nonce = process.env.NONCE || String(Date.now());/' claim.mjs
+          grep -c 'process.env.NONCE' claim.mjs
+
       - name: Run claim
         if: steps.gate.outputs.skip != 'true'
+        timeout-minutes: 12
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
           AUTO: ${{ inputs.auto }}
           SEND: ${{ (github.event_name == 'schedule' || inputs.auto == 'true') && 'true' || inputs.send }}
           WAIT_MIN: ${{ inputs.wait_minutes || '0' }}
+          MAX_CHAIN_PER_DAY: ${{ vars.MAX_CHAIN_PER_DAY }}
+          CLAIM_DAY_LIMIT: ${{ vars.CLAIM_DAY_LIMIT }}
+          CLAIM_IGNORE_REST: ${{ inputs.ignore_rest }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
-          if [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "$AUTO" = "true" ]; then
-            lim=$(curl -fsS -A flop-testnet-agent/1.0 https://faucet.flop.network/limits)
-            next=$(jq -r '.faucet.dailyCap.nextFreeAt // empty' <<< "$lim")
-            if [ -n "$next" ]; then
-              secs=$(( $(date -u -d "$next" +%s) - $(date +%s) ))
-              long=$(gh run list --workflow claim.yml --limit 50 --json createdAt,updatedAt --jq '[.[] | select(((.createdAt|fromdateiso8601) > (now-86400)) and ((.updatedAt|fromdateiso8601) - (.createdAt|fromdateiso8601) > 600))] | length')
-              echo "next free in ${secs}s, long runs in last 24h: ${long:-0}"
-              if [ "$secs" -gt 0 ] && [ "$secs" -le 1200 ] && [ "${long:-0}" = "0" ]; then
-                if [ "$secs" -gt 25 ]; then sleep $((secs - 20)); fi
-                if [ "${WAIT_MIN:-0}" -lt 10 ]; then WAIT_MIN=10; fi
-              fi
-            fi
-          fi
           export NONCE="$(date +%s%3N)"
+          # one run never waits more than a few minutes: the hourly check tries again when the faucet is ready
+          budget_end=$(( $(date +%s) + ${CLAIM_BUDGET_MIN:-8} * 60 ))
           end=$(( $(date +%s) + ${WAIT_MIN:-0} * 60 ))
+          if [ "$end" -gt "$budget_end" ]; then end=$budget_end; fi
           attempt=1
+          lag=0
           while true; do
             node claim.mjs 2>&1 | tee out.txt
             code=${PIPESTATUS[0]}
             if [ "$code" = "0" ]; then break; fi
+            if grep -q 'agent_daily_cap' out.txt; then break; fi
+            if grep -q 'CLAIM BUSY BUDGET SPENT' out.txt; then break; fi
+            # right after a spend the faucet's indexer may not have seen it yet: wait a little and ask again (new nonce)
+            if grep -q 'agent_spend_missing' out.txt && [ "$AUTO" = "true" ] && [ "$lag" -lt 4 ] && [ "$(date +%s)" -lt "$budget_end" ]; then
+              lag=$((lag+1))
+              echo "the faucet has not seen the spend yet; waiting 45s (try $lag of 4)"
+              sleep 45
+              export NONCE="$(date +%s%3N)"
+              continue
+            fi
             if grep -qE 'agent_spend_missing|report_to_operator' out.txt; then break; fi
             if [ "$(date +%s)" -lt "$end" ] && grep -qE 'faucet /limits is not ready|^HTTP (429|503)|faucet_busy|signing_held|indexer_unavailable' out.txt; then
               sleep 15
@@ -124,7 +168,7 @@ jobs:
             fi
             if grep -qE 'fetch failed|^HTTP 5|is not Testnet|does not match' out.txt; then
               attempt=$((attempt+1))
-              if [ "$attempt" -le 4 ]; then sleep 90; continue; fi
+              if [ "$attempt" -le 2 ] && [ "$(date +%s)" -lt "$budget_end" ]; then sleep 45; continue; fi
             fi
             break
           done
@@ -132,9 +176,25 @@ jobs:
             if [ "$code" = "0" ]; then
               gh issue create --title "Testnet claim sent" --body "See the run log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
               # hand the new FLOP to the spend agent right away
-              gh workflow run spend.yml -f send=true -f max_flop=all -f auto=true
+              limit="${MAX_CHAIN_PER_DAY:-30}"
+              since=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+              today=$(gh issue list --state all --search "in:title \"Testnet claim sent\" created:>=$since" --limit 100 --json number --jq length)
+              if [ "${today:-0}" -gt "$limit" ]; then
+                echo "chain limit reached ($today claims in 24 hours, limit $limit); the spend agent will run on its own schedule"
+              else
+                gh workflow run spend.yml -f send=true -f max_flop=all -f auto=true
+              fi
+            elif grep -q 'agent_daily_cap' out.txt; then
+              echo "The faucet's daily limit for this wallet is reached; the chain pauses and continues on the next scheduled run."
             elif grep -qE 'agent_spend_missing|report_to_operator' out.txt; then
               gh issue create --title "Testnet claim stopped" --body "The faucet asked not to retry. Details: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID . It reopens by itself after a spend settles, or close this issue to try again."
             fi
           fi
           exit 0
+
+      - name: Save the claim history (also when the run failed or was cancelled)
+        if: always() && steps.gate.outputs.skip != 'true' && hashFiles('.claim-memory.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .claim-memory.json
+          key: claim-memory-${{ github.run_id }}
