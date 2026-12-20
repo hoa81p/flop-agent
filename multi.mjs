@@ -56,6 +56,13 @@ const HUNT_SEC = int(env.MULTI_HUNT_SEC, 420); // keep going round the candidate
 const INDEXER = String(env.INDEXER_URL || "https://flopmesh.com").split(",")[0].trim() || "https://flopmesh.com"; // the variable may hold a list: the first one is used
 const RPC_LIST = String(env.RPC_URLS || "wss://testnet.flop.network,wss://flop-testnet-rpc.publicnode.com").split(",").map((x) => x.trim()).filter(Boolean);
 const PENDING_FILE = ".pending-channels.json";
+const MAX_COSTLY = int(env.MULTI_MAX_COSTLY, 1);      // sessions that may cost money without settling before the pass stops (each open + refund burns network fees)
+const TURN_RETRIES = int(env.MULTI_TURN_RETRIES, 3);  // retries of one turn after a temporary miner error (the channel is already paid, a retry costs nothing extra)
+const BAD_FILE = ".bad-multi.json";                   // miners that took our money without settling: skipped for a while (saved in the cache by the workflow)
+const BAD_HOURS = num(env.MULTI_BAD_HOURS, 3);
+function loadBad() { try { const o = JSON.parse(readFileSync(BAD_FILE, "utf8")); return o && typeof o === "object" ? o : {}; } catch { return {}; } }
+function isBad(endpoint) { const t = loadBad()[endpoint]; return !!t && Date.now() - t < BAD_HOURS * 3600e3; }
+function markBad(endpoint) { try { const o = loadBad(); o[endpoint] = Date.now(); for (const k of Object.keys(o)) if (Date.now() - o[k] > 48 * 3600e3) delete o[k]; writeFileSync(BAD_FILE, JSON.stringify(o)); } catch {} }
 const flopToPlanck = (f) => BigInt(Math.round(f * 1e6)) * 10n ** 12n;
 const fmtFlop = (p) => (Number(BigInt(p) / 10n ** 12n) / 1e6).toFixed(6);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -231,9 +238,11 @@ async function attempt(ctx, t) {
   const quiet = ctx.pass > 1; // from the second round on only a miner that becomes usable is worth a line
   const skip = (why, transient = false, weight = 1) => { if (!quiet || !transient) console.log(`skipping ${tag}: ${why}`); return { status: "skip", transient, weight }; };
 
+  if (isBad(t.endpoint)) return skip(`it took money without settling in the last ${BAD_HOURS} hours`);
   // 1) the miner's own offer first: it is cheap and it says whether the miner has a free slot right now
   const po = await probeOffer(t.endpoint);
   const offer = po.offer;
+  let lastProbe = Date.now();
   if (!offer && AUTO) return skip(`no signed offer right now (${po.why})`, !/HTTP 404/.test(po.why), /no answer|HTTP 50[0-9]/.test(po.why) && !/HTTP 503/.test(po.why) ? 10 : 1); // a host that times out or is broken is dropped after a few rounds
   let floor = offer ? offer.minEscrow : 0n;
   if (MIN_ESCROW_ENV > 0 && flopToPlanck(MIN_ESCROW_ENV) > floor) floor = flopToPlanck(MIN_ESCROW_ENV);
@@ -290,6 +299,12 @@ async function attempt(ctx, t) {
     beforeSpend: async (kind) => {
       console.log(`about to spend (${kind}) [+${Math.round((Date.now() - tStart) / 1000)}s]`);
       if (/open/i.test(String(kind)) && ++opens > MAX_OPENS) throw new Error(`this session already opened ${MAX_OPENS} channel(s); it will not open another`);
+      if (/open/i.test(String(kind)) && Date.now() - lastProbe > 15000) {
+        // the identity checks and a slow chain connection can take a while: ask the miner once more, so FLOP is never locked for a miner that became busy
+        const pr = await probeOffer(t.endpoint);
+        if (!pr.offer) throw new Error(`the miner has no free slot right before opening (${pr.why}); nothing is opened`);
+        lastProbe = Date.now();
+      }
     },
   };
   let session;
@@ -346,9 +361,23 @@ async function attempt(ctx, t) {
       const userText = i === 0 ? firstUser : `Question ${i + 1}: ${QUESTIONS[i % QUESTIONS.length]}`;
       const envelope = makeEnvelope(userText);
       streamed = "";
-      const res = await withTimeout(
-        session.turn(envelope, { requestId: `multi-${stamp}-${i}`, onText: (x) => { x = String(x); streamed = x.startsWith(streamed) ? x : streamed + x; } }),
-        TURN_RACE_SEC * 1000, `turn ${i + 1}`);
+      let res;
+      for (let n = 0; ; n++) {
+        try {
+          res = await withTimeout(
+            session.turn(envelope, { requestId: `multi-${stamp}-${i}` + (n ? `-r${n}` : ""), onText: (x) => { x = String(x); streamed = x.startsWith(streamed) ? x : streamed + x; } }),
+            TURN_RACE_SEC * 1000, `turn ${i + 1}`);
+          break;
+        } catch (err) {
+          const m = String(err && err.message ? err.message : err);
+          const temporary = /\b50[234]\b|upstream unavailable|ECONNRESET|ETIMEDOUT|fetch failed|socket hang up/i.test(m) && !/took longer|\/session\/open|headroom/i.test(m);
+          if (!temporary || n >= TURN_RETRIES) throw err;
+          const wait = [8, 15, 30][n] || 30;
+          console.log(`turn ${i + 1} hit a temporary miner error (${short(m, 120)}); retry ${n + 1}/${TURN_RETRIES} in ${wait}s (the channel is already paid)`);
+          streamed = "";
+          await sleep(wait * 1000);
+        }
+      }
       if (res.channelId !== lastChannel) noteChannel(res.channelId);
       lastChannel = res.channelId;
       const rc = res.receipt || {};
@@ -383,7 +412,8 @@ async function attempt(ctx, t) {
     return { status: "ok", done, sumGn };
   }
   if (done > 0) console.log(`SESSION NOT SETTLED: ${done} turns were verified but the channel is not closed, so it will be refunded by timeout and its G_n will not count`);
-  return { status: debited > 0n ? "cost" : "skip" };
+  if (debited > 0n) { markBad(t.endpoint); return { status: "cost" }; }
+  return { status: "skip", transient: true, weight: 2 };
 }
 
 async function main() {
@@ -435,7 +465,7 @@ async function main() {
       catch (err) { console.log("attempt failed: " + short(err && err.stack ? err.stack : err, 300)); r = { status: "skip", transient: true }; }
       if (r.status === "ok") { result = r; break; }
       if (r.status === "nofunds") { stopAll = true; break; }
-      if (r.status === "cost") { costly++; if (costly >= 2) { console.log("two sessions in a row cost money without a settled result: stopping this pass"); stopAll = true; break; } }
+      if (r.status === "cost") { e.dead = true; costly++; if (costly >= MAX_COSTLY) { console.log(`${costly} session(s) cost money without a settled result: stopping this pass (each failed open burns network fees)`); stopAll = true; break; } }
       if (r.status === "skip") {
         if (!r.transient) e.dead = true;
         else if ((e.fails += (r.weight || 1)) >= 40) e.dead = true;
