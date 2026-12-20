@@ -950,6 +950,15 @@ async function main() {
   let stuck = [];       // { cid, c, esc, verified, verifiedSecs }: channels left without an answer
   const unresolved = []; // left channels that could not be refunded
   { const f = []; await drainPending(pair, f); for (const cid of f) unresolved.push({ cid }); } // channels kept by earlier passes
+  // Multi-turn mode: only rank the miners (checks, balance and refunds above are done); multi.mjs walks the list and opens the session.
+  if (process.env.CANDIDATES_ONLY === "1") {
+    const out = list.slice(0, 30).map((c) => ({ miner: c.miner, endpoint: c.endpoint, model: c.slug, ratio: Number(c.ratio || 0), paid: c.paid || 0, recent10Bad: c.recent10Bad || 0 }));
+    writeFileSync(".candidates.json", JSON.stringify(out));
+    if (unresolved.length) console.log(`UNRESOLVED CHANNELS: ${[...new Set(unresolved.map((x) => x.cid))].join(" ")}`);
+    console.log(`CANDIDATES OK ${out.length}`);
+    await api.disconnect();
+    process.exit(0);
+  }
   let committed = 0n;   // escrow that is out of the wallet (paid or locked in a channel)
   let minerIdx = 0;
   let attempts = 0;
