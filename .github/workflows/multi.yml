@@ -70,7 +70,9 @@ jobs:
 
       - name: Remove stale journal locks (only one job uses the wallet at a time)
         run: |
+          umask 077
           mkdir -p ~/.flop/payers .flop-journal
+          chmod -R go-rwx ~/.flop .flop-journal 2>/dev/null || true
           find ~/.flop/payers .flop-journal -iname '*lock*' -type f -print -delete 2>/dev/null || true
 
       - name: Multi-turn session
