@@ -12,7 +12,7 @@
 // Environment: AGENT_WALLET_SEED, SEND, and optionally
 //   ENDPOINT / MODEL / MINER      manual target (the miner address is read from the miner itself when empty)
 //   MULTI_TURNS (11)              turns in the one channel
-//   MULTI_MAX_ESCROW_FLOP (1.5)   most one channel may lock; a miner whose own minimum is higher is skipped (auto) or the ceiling is raised (manual)
+//   MULTI_MAX_ESCROW_FLOP (3)     most one channel may lock; a miner whose own minimum is higher is skipped (auto) or the ceiling is raised (manual)
 //   MULTI_MAX_TOKENS (1024)       completion tokens per turn        TABLE_CHARS_MT (8000)   size of the table in turn 1
 //   MULTI_HUNT_SEC (420)          how long to keep going round the miners waiting for a free slot   RESERVE_FLOP (3)   FLOP kept free for refund fees
 // Output lines: "SPEND OK ..." / "SOFT STOP: ..." / "MULTI STOP: ..." and "CHANNEL: 0x..." for every channel seen.
@@ -21,8 +21,11 @@ import { Keyring } from "@polkadot/keyring";
 import { cryptoWaitReady, mnemonicValidate, encodeAddress } from "@polkadot/util-crypto";
 import { hexToU8a, u8aToHex } from "@polkadot/util";
 import * as sdk from "@flop-labs/sdk";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync, readdirSync, statSync, chmodSync, existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 
+try { process.umask(0o077); } catch {}
 const env = process.env;
 const num = (v, d) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : d; };
 const int = (v, d) => Math.floor(num(v, d));
@@ -32,7 +35,7 @@ const MODEL_ENV = (env.MODEL || "").trim();
 const MINER_ENV = (env.MINER || "").trim();
 const AUTO = !ENDPOINT;
 const TURNS = Math.min(40, int(env.MULTI_TURNS || env.TURNS, 11));
-const MAX_ESCROW_FLOP = num(env.MULTI_MAX_ESCROW_FLOP || env.ESCROW_FLOP, 1.5);
+const MAX_ESCROW_FLOP = num(env.MULTI_MAX_ESCROW_FLOP || env.ESCROW_FLOP, 3);
 const MIN_ESCROW_ENV = num(env.MIN_ESCROW_FLOP, 0);
 const MAX_TOKENS = int(env.MULTI_MAX_TOKENS, 1024);
 const TABLE_CHARS = int(env.TABLE_CHARS_MT, 8000);
@@ -65,6 +68,26 @@ function withTimeout(promise, ms, label) {
   let timer;
   const limit = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`${label} took longer than ${Math.round(ms / 1000)}s`)), ms); });
   return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
+}
+// The SDK's journal refuses a directory or file that group or others can reach. A directory made by `mkdir -p`, or restored from the cache,
+// can have wider modes, so everything is locked down to the owner before the journal is opened.
+function lockDown(p) {
+  try {
+    if (!existsSync(p)) return;
+    const st = statSync(p);
+    if (st.isDirectory()) { chmodSync(p, 0o700); for (const n of readdirSync(p)) lockDown(join(p, n)); }
+    else chmodSync(p, 0o600);
+  } catch (e) { console.log(`lockDown failed on ${p}: ${short(e && e.message ? e.message : e, 120)}`); }
+}
+// prints every path under p whose mode lets group/others in (for the log)
+function wideModes(p, out = []) {
+  try {
+    if (!existsSync(p)) return out;
+    const st = statSync(p);
+    if (st.mode & 0o077) out.push(`${p} ${(st.mode & 0o777).toString(8)}`);
+    if (st.isDirectory()) for (const n of readdirSync(p)) wideModes(join(p, n), out);
+  } catch {}
+  return out;
 }
 function stop(msg, code = 1) { console.error("MULTI STOP: " + msg); process.exit(code); }
 
@@ -206,12 +229,12 @@ async function attempt(ctx, t) {
   const tag = `${t.miner ? t.miner.slice(0, 8) + "..." : "miner"} at ${hostOf(t.endpoint)} (${model})`;
   console.log(`--- ${tag}`);
   const quiet = ctx.pass > 1; // from the second round on only a miner that becomes usable is worth a line
-  const skip = (why, transient = false) => { if (!quiet || !transient) console.log(`skipping ${tag}: ${why}`); return { status: "skip", transient }; };
+  const skip = (why, transient = false, weight = 1) => { if (!quiet || !transient) console.log(`skipping ${tag}: ${why}`); return { status: "skip", transient, weight }; };
 
   // 1) the miner's own offer first: it is cheap and it says whether the miner has a free slot right now
   const po = await probeOffer(t.endpoint);
   const offer = po.offer;
-  if (!offer && AUTO) return skip(`no signed offer right now (${po.why})`, !/HTTP 404/.test(po.why));
+  if (!offer && AUTO) return skip(`no signed offer right now (${po.why})`, !/HTTP 404/.test(po.why), /no answer|HTTP 50[0-9]/.test(po.why) && !/HTTP 503/.test(po.why) ? 10 : 1); // a host that times out or is broken is dropped after a few rounds
   let floor = offer ? offer.minEscrow : 0n;
   if (MIN_ESCROW_ENV > 0 && flopToPlanck(MIN_ESCROW_ENV) > floor) floor = flopToPlanck(MIN_ESCROW_ENV);
   if (floor === 0n) { floor = flopToPlanck(1.0); console.log("its minimum escrow is unknown: using 1.0 FLOP"); }
@@ -237,12 +260,16 @@ async function attempt(ctx, t) {
   }
   console.log(`escrow floor ${fmtFlop(floor)} FLOP, ceiling ${fmtFlop(ceiling)} FLOP` + (offer ? `; its offer allows ${offer.maxTurns} turns` : ""));
   const free = (await api.query.system.account(pair.address)).data.free.toBigInt();
-  if (SEND && free < ceiling * 2n + flopToPlanck(RESERVE_FLOP)) {
-    console.log(`not enough free FLOP: ${fmtFlop(free)} FLOP free, a session may need ${fmtFlop(ceiling * 2n)} FLOP plus ${RESERVE_FLOP} FLOP for fees`);
+  // what this miner will really ask is its floor (the ceiling is only a limit); the channel count of one session is MAX_OPENS
+  const need = floor * BigInt(MAX_OPENS) + flopToPlanck(RESERVE_FLOP);
+  if (SEND && free < need) {
+    console.log(`not enough free FLOP: ${fmtFlop(free)} FLOP free, this miner needs ${fmtFlop(floor)} FLOP of escrow plus ${RESERVE_FLOP} FLOP kept for fees`);
     return { status: "nofunds" };
   }
 
   mkdirSync(".flop-journal", { recursive: true, mode: 0o700 });
+  lockDown(".flop-journal");
+  lockDown(join(homedir(), ".flop"));
   const journal = new cc.FileSpendJournal(".flop-journal", genesis, pair.address);
   const submitter = new Submitter(api, pair, true); // third argument: wait for finality, which LongSession requires of a spending submitter
   let opens = 0;
@@ -267,7 +294,16 @@ async function attempt(ctx, t) {
   };
   let session;
   try { session = await cc.LongSession.open(cfg); }
-  catch (e) { return skip("LongSession.open refused (nothing was bought): " + short(e && e.message ? e.message : e, 300)); }
+  catch (e) {
+    const msg = String(e && e.message ? e.message : e);
+    if (/group or others|accessible by/i.test(msg)) {
+      // the SDK may create files while opening; lock everything down again, show what was wide, and try once more
+      console.log("journal permissions too wide: " + (wideModes(".flop-journal").concat(wideModes(join(homedir(), ".flop"))).join("; ") || "nothing found"));
+      lockDown(".flop-journal"); lockDown(join(homedir(), ".flop"));
+      try { session = await cc.LongSession.open(cfg); }
+      catch (e2) { return skip("LongSession.open refused (nothing was bought): " + short(e2 && e2.message ? e2.message : e2, 300), true); }
+    } else return skip("LongSession.open refused (nothing was bought): " + short(msg, 300));
+  }
   console.log("LongSession opened (the miner and model were verified; nothing is bought until a turn needs it)");
 
   const noteChannel = (id) => { if (id) console.log(`CHANNEL: ${id}`); };
@@ -402,7 +438,7 @@ async function main() {
       if (r.status === "cost") { costly++; if (costly >= 2) { console.log("two sessions in a row cost money without a settled result: stopping this pass"); stopAll = true; break; } }
       if (r.status === "skip") {
         if (!r.transient) e.dead = true;
-        else if (++e.fails >= 40) e.dead = true;
+        else if ((e.fails += (r.weight || 1)) >= 40) e.dead = true;
         else retry = true;
       }
     }
