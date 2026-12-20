@@ -14,7 +14,7 @@
 //   MULTI_TURNS (11)              turns in the one channel
 //   MULTI_MAX_ESCROW_FLOP (1.5)   most one channel may lock; a miner whose own minimum is higher is skipped (auto) or the ceiling is raised (manual)
 //   MULTI_MAX_TOKENS (1024)       completion tokens per turn        TABLE_CHARS_MT (8000)   size of the table in turn 1
-//   MULTI_MAX_TRIES (10)          miners looked at per run          RESERVE_FLOP (3)        FLOP kept free for refund fees
+//   MULTI_HUNT_SEC (420)          how long to keep going round the miners waiting for a free slot   RESERVE_FLOP (3)   FLOP kept free for refund fees
 // Output lines: "SPEND OK ..." / "SOFT STOP: ..." / "MULTI STOP: ..." and "CHANNEL: 0x..." for every channel seen.
 import { ApiPromise, WsProvider } from "@polkadot/api";
 import { Keyring } from "@polkadot/keyring";
@@ -49,7 +49,7 @@ const gnPerToken = (model) => { if (GN_PER_TOKEN_ENV) return GN_PER_TOKEN_ENV; c
 const MAX_OPENS = int(env.MULTI_MAX_OPENS, 1); // channels one session may open: 1 = never roll over to a second channel
 const MAX_MULT = num(env.MAX_FEE_MULTIPLIER, 100);
 const RESERVE_FLOP = num(env.RESERVE_FLOP, 3);
-const MAX_TRIES = int(env.MULTI_MAX_TRIES, 10);
+const HUNT_SEC = int(env.MULTI_HUNT_SEC, 420); // keep going round the candidate miners this long, waiting for a free slot (a miner that says 'no free capacity' often frees one within seconds)
 const INDEXER = String(env.INDEXER_URL || "https://flopmesh.com").split(",")[0].trim() || "https://flopmesh.com"; // the variable may hold a list: the first one is used
 const RPC_LIST = String(env.RPC_URLS || "wss://testnet.flop.network,wss://flop-testnet-rpc.publicnode.com").split(",").map((x) => x.trim()).filter(Boolean);
 const PENDING_FILE = ".pending-channels.json";
@@ -205,21 +205,13 @@ async function attempt(ctx, t) {
   const model = t.model || MODEL_ENV;
   const tag = `${t.miner ? t.miner.slice(0, 8) + "..." : "miner"} at ${hostOf(t.endpoint)} (${model})`;
   console.log(`--- ${tag}`);
-  const skip = (why) => { console.log(`skipping ${tag}: ${why}`); return { status: "skip" }; };
+  const quiet = ctx.pass > 1; // from the second round on only a miner that becomes usable is worth a line
+  const skip = (why, transient = false) => { if (!quiet || !transient) console.log(`skipping ${tag}: ${why}`); return { status: "skip", transient }; };
 
-  const idr = await buildIdentity(api, cc, t.endpoint, model);
-  if (!idr) return skip("its model identity could not be built");
-  const miner = idr.account ? encodeAddress(hexToU8a(idr.account.startsWith("0x") ? idr.account : "0x" + idr.account), 42) : (t.miner || "");
-  if (!miner) return skip("its address could not be read");
-  if (t.miner && t.miner !== miner) {
-    if (!AUTO) return skip(`the endpoint proves ${miner}, not ${t.miner}`);
-    // the public list paired this host with another address; the host's own signed proof decides (LongSession checks it on the chain)
-    console.log(`the list said ${t.miner.slice(0, 8)}..., the endpoint proves ${miner.slice(0, 8)}...: using the address it proves`);
-  }
-
+  // 1) the miner's own offer first: it is cheap and it says whether the miner has a free slot right now
   const po = await probeOffer(t.endpoint);
   const offer = po.offer;
-  if (!offer && AUTO) return skip(`no signed offer right now (${po.why})`);
+  if (!offer && AUTO) return skip(`no signed offer right now (${po.why})`, !/HTTP 404/.test(po.why));
   let floor = offer ? offer.minEscrow : 0n;
   if (MIN_ESCROW_ENV > 0 && flopToPlanck(MIN_ESCROW_ENV) > floor) floor = flopToPlanck(MIN_ESCROW_ENV);
   if (floor === 0n) { floor = flopToPlanck(1.0); console.log("its minimum escrow is unknown: using 1.0 FLOP"); }
@@ -229,11 +221,21 @@ async function attempt(ctx, t) {
     ceiling = (floor * 105n) / 100n;
     console.log(`its minimum ${fmtFlop(floor)} FLOP is above the ceiling: raised to ${fmtFlop(ceiling)} FLOP`);
   }
-  console.log(`escrow floor ${fmtFlop(floor)} FLOP, ceiling ${fmtFlop(ceiling)} FLOP` + (offer ? `; its offer allows ${offer.maxTurns} turns` : ""));
   if (offer && offer.maxTurns > 0 && offer.maxTurns < TURNS) {
     if (AUTO) return skip(`its offer allows only ${offer.maxTurns} turns, fewer than ${TURNS}`);
     console.log(`warning: the offer allows only ${offer.maxTurns} turns, fewer than ${TURNS}`);
   }
+  // 2) only a miner that can take a session now gets the heavier checks
+  const idr = await buildIdentity(api, cc, t.endpoint, model);
+  if (!idr) return skip("its model identity could not be built", true);
+  const miner = idr.account ? encodeAddress(hexToU8a(idr.account.startsWith("0x") ? idr.account : "0x" + idr.account), 42) : (t.miner || "");
+  if (!miner) return skip("its address could not be read");
+  if (t.miner && t.miner !== miner) {
+    if (!AUTO) return skip(`the endpoint proves ${miner}, not ${t.miner}`);
+    // the public list paired this host with another address; the host's own signed proof decides (LongSession checks it on the chain)
+    console.log(`the list said ${t.miner.slice(0, 8)}..., the endpoint proves ${miner.slice(0, 8)}...: using the address it proves`);
+  }
+  console.log(`escrow floor ${fmtFlop(floor)} FLOP, ceiling ${fmtFlop(ceiling)} FLOP` + (offer ? `; its offer allows ${offer.maxTurns} turns` : ""));
   const free = (await api.query.system.account(pair.address)).data.free.toBigInt();
   if (SEND && free < ceiling * 2n + flopToPlanck(RESERVE_FLOP)) {
     console.log(`not enough free FLOP: ${fmtFlop(free)} FLOP free, a session may need ${fmtFlop(ceiling * 2n)} FLOP plus ${RESERVE_FLOP} FLOP for fees`);
@@ -382,17 +384,32 @@ async function main() {
     if (SEND && mult > MAX_MULT) { console.log(`the network fee multiplier is above the ceiling (${mult.toFixed(1)}x > ${MAX_MULT}x); nothing is opened`); await api.disconnect(); return; }
   } catch {}
 
-  const ctx = { api, pair, cc, Submitter, genesis };
-  let costly = 0, tried = 0, result = null;
-  for (const t of targets) {
-    if (tried >= MAX_TRIES) { console.log("tried the allowed number of miners"); break; }
-    tried++;
-    let r;
-    try { r = await attempt(ctx, t); }
-    catch (e) { console.log("attempt failed: " + short(e && e.stack ? e.stack : e, 400)); r = { status: "skip" }; }
-    if (r.status === "ok") { result = r; break; }
-    if (r.status === "nofunds") break;
-    if (r.status === "cost") { costly++; if (costly >= 2) { console.log("two sessions in a row cost money without a settled result: stopping this pass"); break; } }
+  const ctx = { api, pair, cc, Submitter, genesis, pass: 1 };
+  // Hunt for a free slot: go round the candidates again and again (HTTP only, nothing is bought) until one can take the session.
+  // A miner is dropped from the hunt when it can never fit (minimum escrow too high, too few turns, no offer route) or fails twice.
+  const entries = targets.map((t) => ({ t, dead: false, fails: 0 }));
+  const deadline = Date.now() + (SEND ? HUNT_SEC : 0) * 1000;
+  let costly = 0, result = null, stopAll = false;
+  while (!result && !stopAll) {
+    let retry = false;
+    for (const e of entries) {
+      if (e.dead) continue;
+      let r;
+      try { r = await attempt(ctx, e.t); }
+      catch (err) { console.log("attempt failed: " + short(err && err.stack ? err.stack : err, 300)); r = { status: "skip", transient: true }; }
+      if (r.status === "ok") { result = r; break; }
+      if (r.status === "nofunds") { stopAll = true; break; }
+      if (r.status === "cost") { costly++; if (costly >= 2) { console.log("two sessions in a row cost money without a settled result: stopping this pass"); stopAll = true; break; } }
+      if (r.status === "skip") {
+        if (!r.transient) e.dead = true;
+        else if (++e.fails >= 40) e.dead = true;
+        else retry = true;
+      }
+    }
+    if (result || stopAll || !retry || Date.now() >= deadline) break;
+    ctx.pass++;
+    console.log(`no free slot yet: ${entries.filter((e) => !e.dead).length} miner(s) still in the hunt; trying again (${Math.max(0, Math.round((deadline - Date.now()) / 1000))}s left)`);
+    await sleep(5000);
   }
   try { await api.disconnect(); } catch {}
   if (!result) console.log("SOFT STOP: no miner could run a multi-turn session in this pass; will try again");
