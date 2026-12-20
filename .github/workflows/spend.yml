@@ -148,7 +148,7 @@ jobs:
           REFUND_MAX_WAIT_SEC: ${{ vars.REFUND_MAX_WAIT_SEC }}
           MULTI_MAX_TOKENS: ${{ vars.MULTI_MAX_TOKENS }}
           MULTI_MAX_ESCROW_FLOP: ${{ vars.MULTI_MAX_ESCROW_FLOP }}
-          MULTI_MAX_TRIES: ${{ vars.MULTI_MAX_TRIES }}
+          MULTI_HUNT_SEC: ${{ vars.MULTI_HUNT_SEC }}
           TABLE_CHARS_MT: ${{ vars.TABLE_CHARS_MT }}
           INDEXER_URL: ${{ vars.INDEXER_URLS }}
           OPEN_VIA: ${{ vars.OPEN_VIA }}
@@ -245,9 +245,12 @@ jobs:
           if [ "$pricey" = "1" ]; then
             echo "network fee too high: waiting 10 minutes before the next run"
             sleep 600
-          elif [ "$burn" = "1" ] || [ "$idle" = "1" ]; then
-            echo "nothing usable or the fee burn limit was reached in this run: waiting 2 minutes before the next run"
+          elif [ "$burn" = "1" ]; then
+            echo "this run reached its fee burn limit: waiting 2 minutes before the next run"
             sleep 120
+          elif [ "$idle" = "1" ]; then
+            echo "no miner had a free slot during the whole hunt: waiting 30 seconds before the next run"
+            sleep 30
           fi
           gh workflow run spend.yml -f send=true -f auto=true -f max_flop=all -f session_mode="${SESSION_MODE:-multi}"
           exit 0
