@@ -120,7 +120,10 @@ jobs:
       - name: Remove stale journal locks (only one job uses the wallet at a time)
         if: steps.gate.outputs.skip != 'true'
         run: |
+          # the SDK's journal refuses anything that group or others can reach: private modes for new and restored files
+          umask 077
           mkdir -p ~/.flop/payers .flop-journal
+          chmod -R go-rwx ~/.flop .flop-journal 2>/dev/null || true
           find ~/.flop/payers .flop-journal -iname '*lock*' -type f -print -delete 2>/dev/null || true
 
       - name: Spend one run (two sessions with the best miners, refund what is left, then start the next run)
@@ -158,6 +161,7 @@ jobs:
           HEALTHY_MIN_PAID: ${{ vars.HEALTHY_MIN_PAID }}
         run: |
           set +e
+          umask 077   # everything node creates (journal, payer files) is private to the owner
           # ONE run = at most 2 sessions (miners tried in order). Channels left without an answer are refunded inside this run
           # (waiting for the chain as long as needed); what cannot be refunded goes to the recover workflow; when this run closes
           # it starts the next one.
