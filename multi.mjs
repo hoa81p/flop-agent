@@ -17,7 +17,8 @@
 //   MULTI_HUNT_SEC (420)          how long to keep going round the miners waiting for a free slot   RESERVE_FLOP (3)   FLOP kept free for refund fees
 //   RECONNECT_SEC (300)           a turn that cannot get through is retried (backoff, miner ping, chain check) for this long; then the session is dropped
 //   HEARTBEAT_SEC (15)            every this many seconds the chain head and the miner are pinged while the session lives
-//   CONFIRM_OFFER (1)             0 = do not ask the miner for a second signed offer right before the first purchase
+//   CONFIRM_OFFER (0)             1 = also ask the miner for a second signed offer right before the first purchase (can use up a slot)
+//   TURN_TARGET_SEC (100)         after each turn the completion tokens are capped so the next turn should take about this long (0 = off)
 // Output lines: "SPEND OK ..." / "SOFT STOP: ..." / "MULTI STOP: ..." and "CHANNEL: 0x..." for every channel seen.
 import { ApiPromise, WsProvider } from "@polkadot/api";
 import { Keyring } from "@polkadot/keyring";
@@ -76,6 +77,7 @@ function withTimeout(promise, ms, label) {
 const RECONNECT_SEC = int(env.RECONNECT_SEC, 300);   // how long one turn may stay unreachable before the session is dropped
 const HEARTBEAT_SEC = int(env.HEARTBEAT_SEC, 15);
 const MIN_TOKENS = 256;
+const TURN_TARGET_SEC = int(env.TURN_TARGET_SEC === "0" ? 0 : env.TURN_TARGET_SEC, 100) * (env.TURN_TARGET_SEC === "0" ? 0 : 1);
 const jitter = (ms) => Math.round(ms * (0.8 + Math.random() * 0.4));
 
 // Reads an error and says what it is and what to do about it. retry=false means retrying cannot help.
@@ -91,9 +93,9 @@ function classify(err) {
   if (/duplicate|already (used|seen|exists|processed)|replay/.test(m) && /request/.test(m)) return { kind: "duplicate", retry: true, newId: true, wait: 1 };
   if (/finalized head is|refusing to sign|assertfinalizedheadfresh/.test(m)) return { kind: "chain-stale", retry: true, chain: true, wait: 3 };
   if (/fee multiplier/.test(m)) return { kind: "fee", retry: true, chain: true, wait: 20 };
-  if (/no miner-signed offer|pinned enclave|no live signed offer|bare open/.test(m)) return { kind: "no-offer", retry: true, offer: true, wait: 5 };
+  if (/no miner-signed offer|pinned enclave|no live signed offer|bare open/.test(m)) return { kind: "no-offer", retry: true, wait: 20, max: 2 };
   if (st === 429 || /gpu_busy|too many requests|rate limit|\bbusy\b/.test(m)) return { kind: "busy", retry: true, wait: 6 };
-  if (/inference deadline|deadline exceeded/.test(m)) return { kind: "deadline", retry: true, shrink: true, probe: true, wait: 3 };
+  if (/inference deadline|deadline exceeded/.test(m)) return { kind: "deadline", retry: false };
   if (st === 502 || st === 503 || st === 504 || st === 500 || st === 408) return { kind: "miner-" + st, retry: true, probe: true, wait: 4 };
   if (/websocket|api-ws|disconnected|not connected|1006|1000:|rpc/.test(m)) return { kind: "chain-ws", retry: true, chain: true, wait: 3 };
   if (/fetch failed|econnreset|econnrefused|etimedout|enotfound|eai_again|epipe|socket hang up|terminated|network|und_err|aborted|took longer/.test(m)) return { kind: "network", retry: true, probe: true, wait: 3 };
@@ -384,7 +386,7 @@ async function probeOffer(endpoint) {
 //  3) the miner signs an offer again right now (its slot was free a moment ago; it may be gone) at a price within the ceiling
 //  4) the chain also shows free capacity for it, and the miner has FLOP for its own evidence fees
 // returns { ok, why, transient, note }
-const CONFIRM_OFFER = env.CONFIRM_OFFER !== "0";
+const CONFIRM_OFFER = env.CONFIRM_OFFER === "1"; // off by default: every signed offer the miner hands out can hold one of its few slots
 async function confirmMiner(ctx, t, miner, ceiling) {
   const { api, cc } = ctx;
   const endpoint = t.endpoint;
@@ -554,10 +556,7 @@ async function attempt(ctx, t) {
     if (c.recover) { try { const r = await withTimeout(session.recover(), 60000, "recover"); console.log(`  repair: journal re-read (debited ${fmtFlop(r.debited || 0n)} FLOP, channels ${(r.channels || []).length})`); } catch (e) { console.log("  repair: recover failed: " + short(e && e.message ? e.message : e, 120)); } }
     const fresh = await ensureChainFresh(ctx, Math.min(leftMs, c.chain ? 60000 : 15000));
     if (!fresh) console.log("  repair: the chain head is still stale; trying anyway");
-    if (c.offer) {
-      const t1 = Date.now();
-      while (Date.now() - t1 < Math.min(leftMs, 60000)) { const po = await probeOffer(t.endpoint); if (po.offer) { console.log("  repair: the miner signs an offer again"); break; } await sleep(4000); }
-    } else if (c.probe) {
+    if (c.probe) {
       const back = await waitMinerBack(cc, t.endpoint, Math.min(leftMs, 45000));
       console.log(back ? "  repair: the miner answers again" : "  repair: the miner is still silent");
     }
@@ -567,6 +566,7 @@ async function attempt(ctx, t) {
     for (let i = 0; i < TURNS; i++) {
       const userText = i === 0 ? firstUser : `Question ${i + 1}: ${QUESTIONS[i % QUESTIONS.length]}`;
       let envelope;
+      const turnStart = Date.now();
       const res = await resilient(`turn ${i + 1}/${TURNS}`, async (ctl) => {
         envelope = makeEnvelope(userText);
         streamed = "";
@@ -582,6 +582,14 @@ async function attempt(ctx, t) {
       const gnKey = Object.keys(rc).find((k) => /^g_?n$/i.test(k));
       const gn = gnKey && typeof rc[gnKey] === "bigint" ? rc[gnKey] : 0n;
       sumGn += gn; done++;
+      if (TURN_TARGET_SEC > 0) {
+        const ct = Number(rc.completionTokens), lat = Number(rc.latencyMs);
+        const secs = i > 0 ? (Date.now() - turnStart) / 1000 : (lat > 0 ? lat / 1000 : NaN); // turn 1 includes opening the channel, so the miner's own latency is used there
+        if (ct > 0 && secs > 0) {
+          const cap = Math.max(MIN_TOKENS, Math.floor((ct / secs) * TURN_TARGET_SEC));
+          if (cap < curTokens) { console.log(`  adapt: ${ct} tokens in ${secs.toFixed(0)}s (${(ct / secs).toFixed(1)} tok/s); next turns capped at ${cap} tokens (was ${curTokens})`); curTokens = cap; }
+        }
+      }
       console.log(`turn ${i + 1}/${TURNS} verified [+${Math.round((Date.now() - t0) / 1000)}s]: G_n ${gn}, total ${sumGn}, reply ${streamed.length} characters, context ${jsonSafe(envelope.messages).length} characters`);
       if (!streamed.trim()) {
         // the turn is paid and verified but carried no text: leave it out of the history and go on with the next question
@@ -596,7 +604,7 @@ async function attempt(ctx, t) {
     const c = e && e.cls ? e.cls : classify(e);
     fatal = c.kind;
     console.log(`turn failed [${c.kind}]${e && e.gaveUp ? ` and stayed unreachable for ${RECONNECT_SEC}s: GIVING UP on this session` : ""}: ` + short(e && e.stack ? e.stack : e, 500));
-    if (e && e.gaveUp) markBad(t, "fail");
+    if ((e && e.gaveUp) || ["deadline", "channel-limit", "no-offer"].includes(c.kind)) { markBad(t, "fail"); console.log(`  this miner is set aside for a few hours (${c.kind})`); }
   }
 
   let rep = null;
