@@ -101,7 +101,9 @@ jobs:
         if: steps.gate.outputs.skip != 'true'
         uses: actions/cache/restore@v4
         with:
-          path: .bad-miners.json
+          path: |
+            .bad-miners.json
+            .multi-stats.json
           key: bad-miners-${{ github.run_id }}
           restore-keys: |
             bad-miners-
@@ -150,9 +152,6 @@ jobs:
           MULTI_TURNS: ${{ vars.MULTI_TURNS }}
           REFUND_MAX_WAIT_SEC: ${{ vars.REFUND_MAX_WAIT_SEC }}
           MULTI_MAX_TOKENS: ${{ vars.MULTI_MAX_TOKENS }}
-          RECONNECT_SEC: ${{ vars.RECONNECT_SEC }}
-          HEARTBEAT_SEC: ${{ vars.HEARTBEAT_SEC }}
-          CONFIRM_OFFER: ${{ vars.CONFIRM_OFFER }}
           MULTI_MAX_ESCROW_FLOP: ${{ vars.MULTI_MAX_ESCROW_FLOP }}
           MULTI_HUNT_SEC: ${{ vars.MULTI_HUNT_SEC }}
           TABLE_CHARS_MT: ${{ vars.TABLE_CHARS_MT }}
@@ -282,8 +281,10 @@ jobs:
           fi
 
       - name: Save the failed-miner list (also when the run failed or was cancelled)
-        if: always() && steps.gate.outputs.skip != 'true' && hashFiles('.bad-miners.json') != ''
+        if: always() && steps.gate.outputs.skip != 'true' && (hashFiles('.bad-miners.json') != '' || hashFiles('.multi-stats.json') != '')
         uses: actions/cache/save@v4
         with:
-          path: .bad-miners.json
+          path: |
+            .bad-miners.json
+            .multi-stats.json
           key: bad-miners-${{ github.run_id }}
