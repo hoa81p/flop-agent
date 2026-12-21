@@ -84,6 +84,9 @@ jobs:
           MODEL: ${{ inputs.model }}
           MULTI_TURNS: ${{ inputs.turns }}
           MULTI_MAX_ESCROW_FLOP: ${{ inputs.escrow_flop }}
+          RECONNECT_SEC: ${{ vars.RECONNECT_SEC }}
+          HEARTBEAT_SEC: ${{ vars.HEARTBEAT_SEC }}
+          CONFIRM_OFFER: ${{ vars.CONFIRM_OFFER }}
           MULTI_MAX_TOKENS: ${{ inputs.max_tokens }}
           MAX_FEE_MULTIPLIER: ${{ vars.MAX_FEE_MULTIPLIER }}
           INDEXER_URL: ${{ vars.INDEXER_URLS }}
