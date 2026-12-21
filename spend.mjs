@@ -259,7 +259,9 @@ const LOW_BELOW = process.env.LOW_BALANCE_BELOW ? parseFlop(process.env.LOW_BALA
 const LOW_MIN = parseFlop((process.env.LOW_MIN_ESCROW || "0.8").trim()); // smallest escrow worth opening in this mode
 
 async function connect() {
-  const provider = new WsProvider(rpcNow(), 2500, {}, 20000);
+  // one provider that knows every endpoint: after a drop the library reconnects to the next one by itself
+  const start = rpcIdx % RPC_LIST.length;
+  const provider = new WsProvider(RPC_LIST.length > 1 ? [...RPC_LIST.slice(start), ...RPC_LIST.slice(0, start)] : RPC_LIST[0], 2500, {}, 20000);
   provider.on("disconnected", () => { wsDrops++; });
   let timer;
   try {
