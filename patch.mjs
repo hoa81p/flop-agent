@@ -1,0 +1,42 @@
+// Sửa spend.mjs và multi.mjs ngay trong job (sau checkout). Không tìm thấy đúng chỗ thì dừng, chưa tiêu gì.
+import { readFileSync, writeFileSync } from "node:fs";
+function patch(file, edits) {
+  let s = readFileSync(file, "utf8");
+  for (const [find, repl] of edits) {
+    if (s.split(find).length !== 2) { console.error(`PATCH STOP: ${file}: không khớp đúng 1 chỗ: ${find}`); process.exit(1); }
+    s = s.replace(find, () => repl);
+  }
+  writeFileSync(file, s);
+  console.log(`patched ${file}`);
+}
+
+const GAS_CHECK = `{
+        // chỉ recover khi escrow lớn hơn phí gas; kiểm tra TRƯỚC khi chờ chain
+        const gas = (await a.tx.computeChannel[call](id).paymentInfo(pair)).partialFee.toBigInt();
+        const j = ch.unwrap().toJSON();
+        const keys = Object.keys(j || {});
+        const key = keys.find((k) => /^escrow/i.test(k)) || keys.find((k) => /escrow|locked|deposit/i.test(k));
+        let held = null;
+        try { if (key) held = BigInt(j[key]); } catch {}
+        if (held === null || held <= gas) {
+          console.log(held === null
+            ? \`SKIP REFUND \${id}: cannot read the escrow (fields: \${keys.join(",")})\`
+            : \`SKIP REFUND \${id}: escrow \${fmt(held)} FLOP is not above the gas \${fmt(gas)} FLOP\`);
+          await a.disconnect();
+          return "uneconomic";
+        }
+      }
+      `;
+
+patch("spend.mjs", [
+  ["if (deadline && bestNum <= deadline + 2) {", GAS_CHECK + "if (deadline && bestNum <= deadline + 2) {"],
+  ["dropPending(p.cid);\n    if (r === \"failed\")", "dropPending(p.cid);\n    if (r === \"uneconomic\") continue;\n    if (r === \"failed\")"],
+  ["if (r === \"failed\" || r === \"pending\") {", "if (r === \"uneconomic\") continue;\n        if (r === \"failed\" || r === \"pending\") {"],
+]);
+
+patch("multi.mjs", [
+  ["int(env.TABLE_CHARS_MT, 8000)", "int(env.TABLE_CHARS_MT, 24000)"],
+  ["status: debited > 0n ? \"cost\" : \"skip\"", "status: opens > 0 ? \"cost\" : \"skip\""],
+  ["console.log(\"two sessions in a row cost money without a settled result: stopping this pass\");",
+   "console.log(\"BOTH SESSIONS FAILED\");"],
+]);
