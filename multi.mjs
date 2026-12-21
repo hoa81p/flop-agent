@@ -137,19 +137,31 @@ const QUESTIONS = [
 ];
 const SYSTEM = "You are a careful data analyst. Answer completely and concretely, using numbers from the table and from your earlier answers.";
 
+// One provider that knows ALL the RPC endpoints: when a socket drops, the library reconnects to the next endpoint by itself.
 async function connectApi() {
   let last = "";
-  for (let k = 0; k < 5; k++) {
-    const url = RPC_LIST[k % RPC_LIST.length];
+  for (let k = 0; k < 4; k++) {
+    const order = RPC_LIST.length > 1 ? [...RPC_LIST.slice(k % RPC_LIST.length), ...RPC_LIST.slice(0, k % RPC_LIST.length)] : RPC_LIST[0];
+    const provider = new WsProvider(order, 2500, {}, 20000);
     try {
-      const provider = new WsProvider(url, 2500, {}, 20000);
       return await Promise.race([
         ApiPromise.create({ provider }),
         new Promise((_, rej) => setTimeout(() => rej(new Error("websocket connect timeout")), 60000)),
       ]);
-    } catch (e) { last = short(e && e.message ? e.message : e, 120); console.log(`connect to ${url} failed: ${last}`); await sleep(5000); }
+    } catch (e) { last = short(e && e.message ? e.message : e, 120); console.log(`connect failed: ${last}`); try { await provider.disconnect(); } catch {} await sleep(5000); }
   }
   stop("the RPC does not answer (" + last + ")");
+}
+
+// Do not open a channel while the connection to the chain is flapping: wait until it has been steady for a while.
+async function waitStable(ctx, steadyMs, maxWaitMs) {
+  const t0 = Date.now();
+  for (;;) {
+    const steady = ctx.api.isConnected && Date.now() - ctx.lastDisc >= steadyMs;
+    if (steady) return true;
+    if (Date.now() - t0 > maxWaitMs) return false;
+    await sleep(2000);
+  }
 }
 
 // ---- the model identity LongSession needs as input (proposed from the miner's own info proof, completed from the chain registry;
@@ -232,7 +244,7 @@ async function probeOffer(endpoint) {
 
 async function waitConnected(api, maxMs) {
   const t0 = Date.now();
-  while (!api.isConnected && Date.now() - t0 < maxMs) { try { await api.connect(); } catch {} await sleep(3000); }
+  while (!api.isConnected && Date.now() - t0 < maxMs) await sleep(3000); // the library reconnects by itself (rotating through the endpoints)
   return api.isConnected;
 }
 
@@ -287,6 +299,9 @@ async function attempt(ctx, t) {
     return { status: "nofunds" };
   }
 
+  // a channel is only opened over a steady connection: a drop in the middle of the opening or the settlement is what orphans channels
+  if (!(await waitStable(ctx, 45000, 180000))) return skip("the connection to the chain keeps dropping (not steady for 45 seconds); no channel is opened now", true);
+
   // ---- connection care: a heartbeat to the chain, reconnecting, and the 5-minute rule ----
   const live = { inTurn: false, lastFrame: Date.now(), outageSince: null, gaveUp: false, lastReconnect: 0, onGiveUp: null };
   const abandoned = new Promise((res) => { live.onGiveUp = res; });
@@ -300,7 +315,6 @@ async function attempt(ctx, t) {
   const heartbeat = setInterval(() => { if (api.isConnected) api.rpc.chain.getFinalizedHead().catch(() => {}); }, 15000);
   const watchdog = setInterval(() => {
     const now = Date.now();
-    if (!api.isConnected && now - live.lastReconnect > 10000) { live.lastReconnect = now; Promise.resolve().then(() => api.connect()).catch(() => {}); }
     if (live.outageSince && now - live.outageSince > DEAD_AFTER_MS) giveUp("no connection to the chain for 5 minutes");
     else if (live.inTurn && now - live.lastFrame > DEAD_AFTER_MS) giveUp("the miner sent nothing for 5 minutes");
   }, 5000);
@@ -549,7 +563,8 @@ async function main() {
     if (SEND && mult > MAX_MULT) { console.log(`the network fee multiplier is above the ceiling (${mult.toFixed(1)}x > ${MAX_MULT}x); nothing is opened`); await api.disconnect(); return; }
   } catch {}
 
-  const ctx = { api, pair, cc, Submitter, genesis, pass: 1 };
+  const ctx = { api, pair, cc, Submitter, genesis, pass: 1, lastDisc: 0 };
+  api.on("disconnected", () => { ctx.lastDisc = Date.now(); });
   // Hunt for a free slot: go round the candidates again and again (HTTP only, nothing is bought) until one can take the session.
   // A miner is dropped from the hunt when it can never fit (minimum escrow too high, too few turns, no offer route) or fails twice.
   const statsAll = loadStats();
