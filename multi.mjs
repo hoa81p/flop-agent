@@ -15,10 +15,6 @@
 //   MULTI_MAX_ESCROW_FLOP (3)     most one channel may lock; a miner whose own minimum is higher is skipped (auto) or the ceiling is raised (manual)
 //   MULTI_MAX_TOKENS (1024)       completion tokens per turn        TABLE_CHARS_MT (8000)   size of the table in turn 1
 //   MULTI_HUNT_SEC (420)          how long to keep going round the miners waiting for a free slot   RESERVE_FLOP (3)   FLOP kept free for refund fees
-//   RECONNECT_SEC (300)           a turn that cannot get through is retried (backoff, miner ping, chain check) for this long; then the session is dropped
-//   HEARTBEAT_SEC (15)            every this many seconds the chain head and the miner are pinged while the session lives
-//   CONFIRM_OFFER (0)             1 = also ask the miner for a second signed offer right before the first purchase (can use up a slot)
-//   TURN_TARGET_SEC (100)         after each turn the completion tokens are capped so the next turn should take about this long (0 = off)
 // Output lines: "SPEND OK ..." / "SOFT STOP: ..." / "MULTI STOP: ..." and "CHANNEL: 0x..." for every channel seen.
 import { ApiPromise, WsProvider } from "@polkadot/api";
 import { Keyring } from "@polkadot/keyring";
@@ -45,10 +41,10 @@ const TABLE_CHARS = int(env.TABLE_CHARS_MT, 8000);
 // A channel can settle at most (the miner's calibrated rate x the time that has passed) of G_n, and never more than rate x window in total.
 // So the window is long (more G_n fit in one channel) and, before it is closed, the SDK waits up to turnTimeoutSeconds for the allowance
 // to catch up with the verified work (150 s was not enough: the channel stayed unsettled and was refunded by timeout, with no G_n counted).
-const WINDOW_SEC = int(env.WINDOW_SEC, 1500);
-const LOCK_SEC = int(env.MAX_LOCK_SEC, 2400);
-const TURN_TIMEOUT_SEC = int(env.TURN_TIMEOUT_SEC, 420);
-const TURN_RACE_SEC = int(env.TURN_RACE_SEC, 600); // a safety net only: the SDK's own turn timeout (turnTimeoutSeconds) acts first. The first turn also includes opening the channel
+const WINDOW_SEC = int(env.WINDOW_SEC, 2100); // channel window: slow miners need time; the escrow comes back at its end if the session fails
+const LOCK_SEC = int(env.MAX_LOCK_SEC, 3000);
+const TURN_TIMEOUT_SEC = int(env.TURN_TIMEOUT_SEC, 300); // the SDK's limit for ONE turn (a turn that sends nothing for this long is dead)
+const DEAD_AFTER_MS = 5 * 60 * 1000; // no chain connection, or nothing from the miner, for this long: the channel is abandoned
 const GN_PER_TOKEN_ENV = env.GN_PER_TOKEN ? BigInt(int(env.GN_PER_TOKEN, 100)) : 0n;
 // upper bound of G_n per token (prompt + completion), only used to size the escrow check; a 14b model measured about 65, so 12 x billions of parameters keeps a wide margin
 const gnPerToken = (model) => { if (GN_PER_TOKEN_ENV) return GN_PER_TOKEN_ENV; const m = String(model).match(/(\d+(?:\.\d+)?)\s*b\b/i); return BigInt(Math.max(60, Math.round(12 * (m ? Number(m[1]) : 14)))); };
@@ -69,170 +65,9 @@ const hostOf = (u) => { try { return new URL(u).hostname; } catch { return Strin
 // had succeeded and aborted the shared signal, which killed the next turn and the settlement.)
 function withTimeout(promise, ms, label) {
   let timer;
-  const limit = new Promise((_, rej) => { timer = setTimeout(() => rej(Object.assign(new Error(`${label} took longer than ${Math.round(ms / 1000)}s`), { raceTimeout: true })), ms); });
+  const limit = new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`${label} took longer than ${Math.round(ms / 1000)}s`)), ms); });
   return Promise.race([promise, limit]).finally(() => clearTimeout(timer));
 }
-
-// ==== RESILIENCE-BEGIN ====
-const RECONNECT_SEC = int(env.RECONNECT_SEC, 300);   // how long one turn may stay unreachable before the session is dropped
-const HEARTBEAT_SEC = int(env.HEARTBEAT_SEC, 15);
-const MIN_TOKENS = 256;
-const TURN_TARGET_SEC = int(env.TURN_TARGET_SEC === "0" ? 0 : env.TURN_TARGET_SEC, 100) * (env.TURN_TARGET_SEC === "0" ? 0 : 1);
-const jitter = (ms) => Math.round(ms * (0.8 + Math.random() * 0.4));
-
-// Reads an error and says what it is and what to do about it. retry=false means retrying cannot help.
-//   chain: check/repair the chain connection first    offer: wait until the miner signs an offer again    probe: wait until the miner answers a ping
-//   shrink: ask for fewer completion tokens           newId: use a new request id            recover: ask the session to re-read the journal
-function classify(err) {
-  const raw = String(err && err.message ? err.message : err);
-  const m = raw.toLowerCase();
-  const st = Number((raw.match(/(?:\u2192|->|http|status)\s*(\d{3})\b/i) || [])[1] || 0);
-  if (err && err.raceTimeout) return { kind: "race-timeout", retry: false };
-  if (/already opened .* channel/.test(m)) return { kind: "channel-limit", retry: false };
-  if (/insufficient|not enough (free )?flop|balance too low|funds unavailable|cannot pay/.test(m)) return { kind: "funds", retry: false };
-  if (/duplicate|already (used|seen|exists|processed)|replay/.test(m) && /request/.test(m)) return { kind: "duplicate", retry: true, newId: true, wait: 1 };
-  if (/finalized head is|refusing to sign|assertfinalizedheadfresh/.test(m)) return { kind: "chain-stale", retry: true, chain: true, wait: 3 };
-  if (/fee multiplier/.test(m)) return { kind: "fee", retry: true, chain: true, wait: 20 };
-  if (/no miner-signed offer|pinned enclave|no live signed offer|bare open/.test(m)) return { kind: "no-offer", retry: true, wait: 20, max: 2 };
-  if (st === 429 || /gpu_busy|too many requests|rate limit|\bbusy\b/.test(m)) return { kind: "busy", retry: true, wait: 6 };
-  if (/inference deadline|deadline exceeded/.test(m)) return { kind: "deadline", retry: false };
-  if (st === 502 || st === 503 || st === 504 || st === 500 || st === 408) return { kind: "miner-" + st, retry: true, probe: true, wait: 4 };
-  if (/websocket|api-ws|disconnected|not connected|1006|1000:|rpc/.test(m)) return { kind: "chain-ws", retry: true, chain: true, wait: 3 };
-  if (/fetch failed|econnreset|econnrefused|etimedout|enotfound|eai_again|epipe|socket hang up|terminated|network|und_err|aborted|took longer/.test(m)) return { kind: "network", retry: true, probe: true, wait: 3 };
-  if (/session (is )?(closed|not open|aborted|ended)|channel (is )?(closed|not open)/.test(m)) return { kind: "session-state", retry: true, recover: true, wait: 3, max: 2 };
-  if ([400, 401, 403, 404, 405, 413, 422].includes(st)) return { kind: "rejected-" + st, retry: false };
-  return { kind: "unknown", retry: true, probe: true, wait: 5, max: 3 };
-}
-
-// Runs run(ctl) again and again while the error is one that can heal. The budget (default 5 minutes) starts at the FIRST failure and is
-// reset by every success, so a long but working turn is never cut short. heal(c, leftMs, ctl) repairs what the error points at.
-// Throws the last error (tagged e.cls, and e.gaveUp when the budget ran out).
-async function resilient(label, run, heal, opts = {}) {
-  const budgetMs = opts.budgetMs ?? RECONNECT_SEC * 1000;
-  const scale = opts.waitScale ?? 1;
-  const say = opts.log || console.log;
-  const ctl = { idSuffix: 0, tries: 0 };
-  const seen = {};
-  let outageStart = 0;
-  for (;;) {
-    try {
-      const out = await run(ctl);
-      if (outageStart) say(`${label}: connection is back after ${Math.round((Date.now() - outageStart) / 1000)}s (${ctl.tries} retr${ctl.tries === 1 ? "y" : "ies"})`);
-      return out;
-    } catch (e) {
-      const c = classify(e);
-      e.cls = c;
-      const why = short(e && e.message ? e.message : e, 220);
-      if (!c.retry) throw e;
-      seen[c.kind] = (seen[c.kind] || 0) + 1;
-      if (c.max && seen[c.kind] > c.max) { say(`${label}: [${c.kind}] keeps coming back; not retrying`); throw e; }
-      if (!outageStart) outageStart = Date.now();
-      const left = budgetMs - (Date.now() - outageStart);
-      if (left <= 0) { e.gaveUp = true; throw e; }
-      ctl.tries++;
-      say(`${label} failed [${c.kind}]; reconnecting, attempt ${ctl.tries}, ${Math.round(left / 1000)}s left of ${Math.round(budgetMs / 1000)}s: ${why}`);
-      try { await heal(c, left, ctl); } catch (h) { say(`${label}: repair step failed: ${short(h && h.message ? h.message : h, 160)}`); }
-      const left2 = budgetMs - (Date.now() - outageStart);
-      if (left2 <= 0) { e.gaveUp = true; throw e; }
-      const wait = Math.min(left2, jitter(Math.min(30, (c.wait || 3) * Math.pow(1.5, Math.min(ctl.tries, 6) - 1)) * 1000 * scale));
-      await sleep(wait);
-    }
-  }
-}
-// ==== RESILIENCE-END ====
-
-// ---- failed miners are remembered in the same file spend.mjs uses, so the next pass ranks them out ----
-const BAD_FILE = ".bad-miners.json";
-function markBad(t, kind = "fail", secs = null) {
-  try {
-    if (!t || !t.miner) return;
-    let b = {}; try { b = JSON.parse(readFileSync(BAD_FILE, "utf8")) || {}; } catch {}
-    const key = t.miner + "|" + t.endpoint;
-    if (b[key] && b[key].kind === "slow" && kind === "fail") return;
-    b[key] = { t: Date.now(), kind, secs };
-    writeFileSync(BAD_FILE, JSON.stringify(b));
-  } catch {}
-}
-
-// ---- the chain: how old is the finalized head, is the websocket up, bring it back ----
-async function chainAgeSec(api) {
-  try {
-    const head = await withTimeout(api.rpc.chain.getFinalizedHead(), 8000, "finalized head");
-    const at = await withTimeout(api.at(head), 8000, "api.at");
-    const now = await withTimeout(at.query.timestamp.now(), 8000, "timestamp");
-    return (Date.now() - Number(now.toString())) / 1000;
-  } catch { return null; }
-}
-let reviving = false;
-// A websocket that stays down is brought back by hand (a manual disconnect() switches the library's own reconnect off, so this also covers that)
-async function reviveChain(ctx, force = false) {
-  if (reviving) return;
-  reviving = true;
-  try {
-    const api = ctx.api;
-    if (force) { console.log("chain: the node is lagging; reconnecting the websocket"); try { await withTimeout(api.disconnect(), 8000, "disconnect"); } catch {} }
-    else if (api.isConnected) return;
-    else if (ctx.downSince && Date.now() - ctx.downSince < 10000) return; // the library reconnects by itself first
-    else console.log("chain: websocket is down; reconnecting");
-    await withTimeout(api.connect(), 25000, "reconnect");
-    ctx.downSince = 0;
-  } catch (e) { console.log("chain: reconnect failed: " + short(e && e.message ? e.message : e, 120)); }
-  finally { reviving = false; }
-}
-// Waits until the finalized head is fresh enough to sign on (the SDK refuses above 16 s). Returns false when it stays stale.
-async function ensureChainFresh(ctx, maxWaitMs, okSec = 10) {
-  const t0 = Date.now();
-  let stale = 0;
-  for (;;) {
-    if (!ctx.api.isConnected) ctx.downSince = ctx.downSince || Date.now(); else ctx.downSince = 0;
-    const age = await chainAgeSec(ctx.api);
-    if (age !== null && age <= okSec) return true;
-    if (Date.now() - t0 >= maxWaitMs) return false;
-    if (age === null || !ctx.api.isConnected) await reviveChain(ctx);
-    else if (++stale % 15 === 0) await reviveChain(ctx, true); // about 30 s of a lagging node
-    await sleep(2000);
-  }
-}
-
-// ---- the heartbeat: while the session lives, ping the chain and the miner; log only changes; bring the websocket back ----
-function startHeartbeat(ctx, cc, endpoint) {
-  const st = { minerBad: 0, minerOkAt: Date.now(), ageSec: null, ms: null, stopped: false };
-  let busy = false, n = 0;
-  const tick = async () => {
-    if (st.stopped || busy) return;
-    busy = true;
-    try {
-      n++;
-      if (!ctx.api.isConnected) ctx.downSince = ctx.downSince || Date.now(); else ctx.downSince = 0;
-      if (ctx.downSince && Date.now() - ctx.downSince > 10000) await reviveChain(ctx);
-      st.ageSec = await chainAgeSec(ctx.api);
-      const t0 = Date.now();
-      try {
-        await withTimeout(cc.requestSessionInfoProof(endpoint), 10000, "miner ping");
-        st.ms = Date.now() - t0; st.minerOkAt = Date.now();
-        if (st.minerBad) console.log(`heartbeat: the miner answers again (${st.ms} ms)`);
-        st.minerBad = 0;
-      } catch (e) {
-        st.minerBad++;
-        if (st.minerBad === 1 || st.minerBad % 4 === 0) console.log(`heartbeat: the miner does not answer (${st.minerBad} in a row, last answer ${Math.round((Date.now() - st.minerOkAt) / 1000)}s ago): ${short(e && e.message ? e.message : e, 100)}`);
-      }
-      if (n % 4 === 0) console.log(`heartbeat: chain head ${st.ageSec === null ? "unreadable" : st.ageSec.toFixed(1) + "s old"}, websocket ${ctx.api.isConnected ? "up" : "DOWN"}, miner ${st.minerBad ? "SILENT" : (st.ms ?? "?") + " ms"}`);
-    } catch {} finally { busy = false; }
-  };
-  const timer = setInterval(tick, HEARTBEAT_SEC * 1000);
-  if (timer.unref) timer.unref();
-  return { st, stop() { st.stopped = true; clearInterval(timer); } };
-}
-// Waits until the miner answers a ping again. true when it does.
-async function waitMinerBack(cc, endpoint, maxMs) {
-  const t0 = Date.now();
-  while (Date.now() - t0 < maxMs) {
-    try { await withTimeout(cc.requestSessionInfoProof(endpoint), 10000, "miner ping"); return true; } catch {}
-    await sleep(3000);
-  }
-  return false;
-}
-
 // The SDK's journal refuses a directory or file that group or others can reach. A directory made by `mkdir -p`, or restored from the cache,
 // can have wider modes, so everything is locked down to the owner before the journal is opened.
 function lockDown(p) {
@@ -244,6 +79,23 @@ function lockDown(p) {
   } catch {}
 }
 function stop(msg, code = 1) { console.error("MULTI STOP: " + msg); process.exit(code); }
+
+// ---- what this agent has learned about each miner (kept between runs in the Actions cache) ----
+const STATS_FILE = ".multi-stats.json";
+function loadStats() { try { return JSON.parse(readFileSync(STATS_FILE, "utf8")) || {}; } catch { return {}; } }
+function saveStats(all) { try { writeFileSync(STATS_FILE, JSON.stringify(all)); } catch {} }
+function noteMiner(key, patch) { const all = loadStats(); all[key] = { ...(all[key] || {}), ...patch, t: Date.now() }; saveStats(all); }
+const BAD_HOURS = 6;
+
+// ---- what an error means, so the agent can decide by itself what to do ----
+function classify(msg) {
+  const m = String(msg);
+  if (/inference deadline exceeded|TurnTimeoutError|deadline exceeded/i.test(m)) return "deadline";   // the miner ran out of its own time: ask for a shorter answer
+  if (/CHANNEL_BUDGET_EXCEEDED|lifetime budget|TARIFF_EXCEEDS|CALIBRATED_ALLOWANCE|already opened|would pass|exceeds escrow/i.test(m)) return "finish"; // the channel is full: settle what is verified
+  if (/\b(502|503|504|429)\b|fetch failed|ECONN|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|EPIPE|socket|terminated|network|disconnected|not connected|WebSocket|1006|UND_ERR|AbortError|aborted/i.test(m)) return "connectivity";
+  return "other";
+}
+function retryAfter(msg) { const m = String(msg).match(/retry_after_seconds"?\s*[:=]\s*(\d+)/i); return m ? Math.min(30, Number(m[1])) : 5; }
 
 // ---- channels that still need a refund: the same file the spend agent keeps, so its passes refund them when due ----
 const nc = (x) => "0x" + String(x).replace(/^0x/i, "").toLowerCase();
@@ -285,21 +137,18 @@ const QUESTIONS = [
 ];
 const SYSTEM = "You are a careful data analyst. Answer completely and concretely, using numbers from the table and from your earlier answers.";
 
-async function connectApi(soft = false) {
+async function connectApi() {
   let last = "";
   for (let k = 0; k < 5; k++) {
     const url = RPC_LIST[k % RPC_LIST.length];
     try {
-      // the preferred node first, the others behind it: when a node drops the socket the library moves on to the next one
-      const rotated = RPC_LIST.slice(k % RPC_LIST.length).concat(RPC_LIST.slice(0, k % RPC_LIST.length));
-      const provider = new WsProvider(rotated, 2500, {}, 20000);
+      const provider = new WsProvider(url, 2500, {}, 20000);
       return await Promise.race([
         ApiPromise.create({ provider }),
         new Promise((_, rej) => setTimeout(() => rej(new Error("websocket connect timeout")), 60000)),
       ]);
     } catch (e) { last = short(e && e.message ? e.message : e, 120); console.log(`connect to ${url} failed: ${last}`); await sleep(5000); }
   }
-  if (soft) return null;
   stop("the RPC does not answer (" + last + ")");
 }
 
@@ -336,11 +185,13 @@ async function identityFromRegistry(api, model) {
 
 // returns { id, account } or null
 async function buildIdentity(api, cc, endpoint, model) {
-  let mi = {}, account = null;
+  let mi = {}, account = null, ready = null;
+  const tProof = Date.now();
   try {
     const req = await cc.requestSessionInfoProof(endpoint);
     const p = (req.proof && req.proof.proof) || req.proof || {};
     if (typeof p.account_id === "string") account = p.account_id;
+    if (typeof p.ready === "boolean") ready = p.ready;
     mi = p.model_identity || p.modelIdentity || {};
   } catch (e) { console.log("info proof request failed: " + short(e && e.message ? e.message : e, 160)); return null; }
   const pick = (...names) => { for (const n of names) if (mi[n] !== undefined && mi[n] !== null) return mi[n]; return undefined; };
@@ -363,7 +214,7 @@ async function buildIdentity(api, cc, endpoint, model) {
     id = { ...match[0], backendModelName: id.backendModelName, requestedSlug: id.requestedSlug };
   }
   if (!id.backendModelName) id.backendModelName = id.registryModel || model;
-  return { id, account };
+  return { id, account, ready, ms: Date.now() - tProof };
 }
 
 // The miner's own signed offer (POST /session/offer): minimum escrow and turn limit. One call; the answer is only read.
@@ -379,74 +230,33 @@ async function probeOffer(endpoint) {
   } catch (e) { return { offer: null, why: "no answer: " + short(e && e.message ? e.message : e, 100) }; }
 }
 
-
-// The miner is asked to confirm BEFORE a channel can be opened. Nothing here buys anything.
-//  1) the chain is fresh and the fee multiplier is acceptable (the SDK refuses to sign on a stale head; a log lost a whole session to that)
-//  2) the miner answers a live info-proof request, says it is ready, is the account we expect, and answers fast enough
-//  3) the miner signs an offer again right now (its slot was free a moment ago; it may be gone) at a price within the ceiling
-//  4) the chain also shows free capacity for it, and the miner has FLOP for its own evidence fees
-// returns { ok, why, transient, note }
-const CONFIRM_OFFER = env.CONFIRM_OFFER === "1"; // off by default: every signed offer the miner hands out can hold one of its few slots
-async function confirmMiner(ctx, t, miner, ceiling) {
-  const { api, cc } = ctx;
-  const endpoint = t.endpoint;
-  if (!(await ensureChainFresh(ctx, 60000))) return { ok: false, why: "the chain head is stale (the node is lagging)", transient: true };
-  try {
-    const nfm = await api.query.transactionPayment.nextFeeMultiplier();
-    const mult = Number(BigInt(nfm.toString()) / 10n ** 15n) / 1000;
-    if (SEND && mult > MAX_MULT) return { ok: false, why: `fee multiplier ${mult.toFixed(1)}x is above ${MAX_MULT}x`, transient: true };
-  } catch {}
-  let ms = 0;
-  try {
-    const t1 = Date.now();
-    const req = await withTimeout(cc.requestSessionInfoProof(endpoint), 12000, "info proof");
-    ms = Date.now() - t1;
-    const p = (req.proof && req.proof.proof) || req.proof || {};
-    if (req.ready === false || p.ready === false) return { ok: false, why: "the miner says it is not ready", transient: true };
-    if (typeof p.account_id === "string") {
-      const acct = encodeAddress(hexToU8a(p.account_id.startsWith("0x") ? p.account_id : "0x" + p.account_id), 42);
-      if (acct !== miner) return { ok: false, why: `the miner proves ${acct.slice(0, 8)}..., not ${miner.slice(0, 8)}...`, transient: false };
-    }
-  } catch (e) { return { ok: false, why: "no live info proof: " + short(e && e.message ? e.message : e, 120), transient: true }; }
-  if (ms > 8000) return { ok: false, why: `its info proof took ${ms} ms`, transient: true };
-  let note = `info proof ${ms} ms`;
-  if (CONFIRM_OFFER) {
-    const po = await probeOffer(endpoint);
-    if (!po.offer) return { ok: false, why: `it no longer signs an offer (${po.why})`, transient: true };
-    if (po.offer.minEscrow > ceiling) return { ok: false, why: `its minimum escrow rose to ${fmtFlop(po.offer.minEscrow)} FLOP, above the ceiling`, transient: false };
-    note += `, offer ok (minimum ${fmtFlop(po.offer.minEscrow)} FLOP)`;
-  }
-  try {
-    const fn = cc.readMinerCapacity || (sdk.computeChannel && sdk.computeChannel.readMinerCapacity);
-    if (typeof fn === "function") {
-      const head = await api.rpc.chain.getFinalizedHead();
-      const cap = await fn(api, miner, head.toHex());
-      if (cap && cap.fits === false) return { ok: false, why: `no free capacity on the chain (${cap.reason || "does not fit"})`, transient: true };
-      note += ", capacity free";
-    }
-  } catch {}
-  try {
-    const mfree = (await api.query.system.account(miner)).data.free.toBigInt();
-    if (mfree < flopToPlanck(3)) return { ok: false, why: `its own balance ${fmtFlop(mfree)} FLOP is too low for evidence fees`, transient: true };
-  } catch {}
-  return { ok: true, note };
+async function waitConnected(api, maxMs) {
+  const t0 = Date.now();
+  while (!api.isConnected && Date.now() - t0 < maxMs) { try { await api.connect(); } catch {} await sleep(3000); }
+  return api.isConnected;
 }
 
 // One miner: returns { status: "skip" | "ok" | "cost" | "nofunds", ... }. "skip" means nothing was bought.
 async function attempt(ctx, t) {
   const { api, pair, cc, Submitter, genesis } = ctx;
   const model = t.model || MODEL_ENV;
-  const tag = `${t.miner ? t.miner.slice(0, 8) + "..." : "miner"} at ${hostOf(t.endpoint)} (${model})`;
+  const host = hostOf(t.endpoint);
+  const tag = `${t.miner ? t.miner.slice(0, 8) + "..." : "miner"} at ${host} (${model})`;
   console.log(`--- ${tag}`);
   const quiet = ctx.pass > 1; // from the second round on only a miner that becomes usable is worth a line
   const skip = (why, transient = false, weight = 1) => { if (!quiet || !transient) console.log(`skipping ${tag}: ${why}`); return { status: "skip", transient, weight }; };
 
-  // 1) the miner's own offer first: it is cheap and it says whether the miner has a free slot right now
+  // what an earlier run taught about this miner
+  const known = loadStats()[host] || {};
+  if (known.badUntil && known.badUntil > Date.now()) return skip(`remembered as unreliable (${known.badWhy || "earlier failure"}) until ${new Date(known.badUntil).toISOString().slice(11, 16)} UTC`);
+
+  // 1) confirm the miner BEFORE any channel is opened: its own offer (free slot, minimum escrow, turns) ...
   const po = await probeOffer(t.endpoint);
   const offer = po.offer;
-  if (!offer && AUTO) return skip(`no signed offer right now (${po.why})`, !/HTTP 404/.test(po.why), /no answer|HTTP 50[0-9]/.test(po.why) && !/HTTP 503/.test(po.why) ? 10 : 1); // a host that times out or is broken is dropped after a few rounds
+  if (!offer && AUTO) return skip(`no signed offer right now (${po.why})`, !/HTTP 404/.test(po.why), /no answer|HTTP 50[0-9]/.test(po.why) && !/HTTP 503/.test(po.why) ? 10 : 1);
   let floor = offer ? offer.minEscrow : 0n;
   if (MIN_ESCROW_ENV > 0 && flopToPlanck(MIN_ESCROW_ENV) > floor) floor = flopToPlanck(MIN_ESCROW_ENV);
+  if (known.minEscrow && flopToPlanck(known.minEscrow) > floor) floor = flopToPlanck(known.minEscrow); // a minimum this miner once told us about
   if (floor === 0n) { floor = flopToPlanck(1.0); console.log("its minimum escrow is unknown: using 1.0 FLOP"); }
   let ceiling = flopToPlanck(MAX_ESCROW_FLOP);
   if (floor > ceiling) {
@@ -458,24 +268,43 @@ async function attempt(ctx, t) {
     if (AUTO) return skip(`its offer allows only ${offer.maxTurns} turns, fewer than ${TURNS}`);
     console.log(`warning: the offer allows only ${offer.maxTurns} turns, fewer than ${TURNS}`);
   }
-  // 2) only a miner that can take a session now gets the heavier checks
+  // 2) ... and its signed proof: identity, address, ready flag and how fast it answers
   const idr = await buildIdentity(api, cc, t.endpoint, model);
   if (!idr) return skip("its model identity could not be built", true);
+  if (idr.ready === false) return skip("the miner reports that it is not ready", true);
+  if (idr.ms > 8000) return skip(`its proof took ${idr.ms} ms to arrive`, true);
   const miner = idr.account ? encodeAddress(hexToU8a(idr.account.startsWith("0x") ? idr.account : "0x" + idr.account), 42) : (t.miner || "");
   if (!miner) return skip("its address could not be read");
   if (t.miner && t.miner !== miner) {
     if (!AUTO) return skip(`the endpoint proves ${miner}, not ${t.miner}`);
-    // the public list paired this host with another address; the host's own signed proof decides (LongSession checks it on the chain)
     console.log(`the list said ${t.miner.slice(0, 8)}..., the endpoint proves ${miner.slice(0, 8)}...: using the address it proves`);
   }
-  console.log(`escrow floor ${fmtFlop(floor)} FLOP, ceiling ${fmtFlop(ceiling)} FLOP` + (offer ? `; its offer allows ${offer.maxTurns} turns` : ""));
+  console.log(`escrow floor ${fmtFlop(floor)} FLOP, ceiling ${fmtFlop(ceiling)} FLOP` + (offer ? `; its offer allows ${offer.maxTurns} turns` : "") + (known.avgTurnSec ? `; earlier runs: about ${known.avgTurnSec}s per turn` : ""));
   const free = (await api.query.system.account(pair.address)).data.free.toBigInt();
-  // what this miner will really ask is its floor (the ceiling is only a limit); the channel count of one session is MAX_OPENS
   const need = floor * BigInt(MAX_OPENS) + flopToPlanck(RESERVE_FLOP);
   if (SEND && free < need) {
     console.log(`not enough free FLOP: ${fmtFlop(free)} FLOP free, this miner needs ${fmtFlop(floor)} FLOP of escrow plus ${RESERVE_FLOP} FLOP kept for fees`);
     return { status: "nofunds" };
   }
+
+  // ---- connection care: a heartbeat to the chain, reconnecting, and the 5-minute rule ----
+  const live = { inTurn: false, lastFrame: Date.now(), outageSince: null, gaveUp: false, lastReconnect: 0, onGiveUp: null };
+  const abandoned = new Promise((res) => { live.onGiveUp = res; });
+  const ac = new AbortController();
+  const giveUp = (why) => { if (live.gaveUp) return; live.gaveUp = true; console.log(`giving up this channel: ${why}`); try { ac.abort(); } catch {} live.onGiveUp && live.onGiveUp(); };
+  const guard = (p) => Promise.race([p, abandoned.then(() => { throw new Error("abandoned: no connection for 5 minutes"); })]);
+  const onDisc = () => { if (!live.outageSince) live.outageSince = Date.now(); };
+  const onConn = () => { live.outageSince = null; };
+  api.on("disconnected", onDisc); api.on("connected", onConn);
+  if (!api.isConnected) onDisc();
+  const heartbeat = setInterval(() => { if (api.isConnected) api.rpc.chain.getFinalizedHead().catch(() => {}); }, 15000);
+  const watchdog = setInterval(() => {
+    const now = Date.now();
+    if (!api.isConnected && now - live.lastReconnect > 10000) { live.lastReconnect = now; Promise.resolve().then(() => api.connect()).catch(() => {}); }
+    if (live.outageSince && now - live.outageSince > DEAD_AFTER_MS) giveUp("no connection to the chain for 5 minutes");
+    else if (live.inTurn && now - live.lastFrame > DEAD_AFTER_MS) giveUp("the miner sent nothing for 5 minutes");
+  }, 5000);
+  const cleanup = () => { clearInterval(heartbeat); clearInterval(watchdog); try { api.off("disconnected", onDisc); api.off("connected", onConn); } catch {} };
 
   mkdirSync(".flop-journal", { recursive: true, mode: 0o700 });
   lockDown(".flop-journal");
@@ -488,7 +317,7 @@ async function attempt(ctx, t) {
     miner, endpoint: t.endpoint, modelIdentity: idr.id,
     windowSeconds: WINDOW_SEC, maxLockSeconds: LOCK_SEC,
     maxChannelPlanck: ceiling, minChannelPlanck: floor, topUpPlanck: "required",
-    budgetPlanck: ceiling * 1000n, // lifetime ceiling of the journal (it counts every channel ever opened); the real limit per run is MAX_OPENS below
+    budgetPlanck: ceiling * 1000n, // lifetime ceiling of the journal (it counts every channel ever opened); the real limit per run is MAX_OPENS
     maxFeeMultiplierRaw: BigInt(Math.round(MAX_MULT * 1000)) * 10n ** 15n,
     maxTurns: Math.max(TURNS + 1, 2),
     worstCaseTurnGn: (envelope) => {
@@ -497,14 +326,16 @@ async function attempt(ctx, t) {
     },
     turnTimeoutSeconds: TURN_TIMEOUT_SEC,
     indexerUrl: INDEXER,
+    turnSignal: ac.signal, // aborted only by giveUp(): the one deliberate way to abandon a channel
     beforeSpend: async (kind) => {
       console.log(`about to spend (${kind}) [+${Math.round((Date.now() - tStart) / 1000)}s]`);
       if (/open/i.test(String(kind)) && ++opens > MAX_OPENS) throw new Error(`this session already opened ${MAX_OPENS} channel(s); it will not open another`);
     },
   };
+  const tStart = Date.now();
   let session;
   try { session = await cc.LongSession.open(cfg); }
-  catch (e) { return skip("LongSession.open refused (nothing was bought): " + short(e && e.message ? e.message : e, 300)); }
+  catch (e) { cleanup(); return skip("LongSession.open refused (nothing was bought): " + short(e && e.message ? e.message : e, 300)); }
   console.log("LongSession opened (the miner and model were verified; nothing is bought until a turn needs it)");
 
   const noteChannel = (id) => { if (id) console.log(`CHANNEL: ${id}`); };
@@ -519,117 +350,108 @@ async function attempt(ctx, t) {
       console.log("  " + short(jsonSafe(safe), 300));
     }
   };
-  // 3) ask the miner to confirm, right before anything can be bought: chain fresh, miner alive and the right one, still offering a slot at a price we accept, capacity free
-  const conf = await confirmMiner(ctx, t, miner, ceiling);
-  if (!conf.ok) { try { await session.close(); } catch {} return skip(`the miner did not confirm (${conf.why}); nothing was bought`, conf.transient); }
-  console.log(`miner confirmed: ${conf.note}`);
   let startDebited = 0n;
   try { const r0 = await session.recover(); startDebited = BigInt(r0.debited || 0n); report("journal on start", r0); } catch (e) { console.log("recover on start failed: " + short(e && e.message ? e.message : e, 200)); }
 
-  const tStart = Date.now();
   const table = makeTable(TABLE_CHARS);
   const messages = [{ role: "system", content: SYSTEM }];
-  let curTokens = MAX_TOKENS; // shrinks when the miner reports its inference deadline
-  const makeEnvelope = (userText) => ({ version: "flop.chat-turn.v2", model, messages: [...messages, { role: "user", content: userText }], max_tokens: curTokens });
+  const makeEnvelope = (userText, maxTokens) => ({ version: "flop.chat-turn.v2", model, messages: [...messages, { role: "user", content: userText }], max_tokens: maxTokens });
   const firstUser = `Here is a sales table in CSV form.\n${table}\nQuestion 1: ${QUESTIONS[0]}`;
 
   if (!SEND) {
     try {
-      const env1 = makeEnvelope(firstUser);
+      const env1 = makeEnvelope(firstUser, MAX_TOKENS);
       if (typeof cc.validateChatTurnEnvelope === "function") cc.validateChatTurnEnvelope(env1);
       const q = await session.previewTurn(env1);
       console.log("DRY RUN quote for the first turn: " + (q ? `${q.method}, escrow ${fmtFlop(q.amount)} FLOP` : "nothing to buy right now"));
     } catch (e) { console.log("DRY RUN quote failed: " + short(e && e.message ? e.message : e, 300)); }
     try { await session.close(); } catch {}
+    cleanup();
     return { status: "ok", dry: true };
   }
 
-  let sumGn = 0n, done = 0, streamed = "", lastChannel = null, emptyStreak = 0, fatal = null;
+  // ---- the conversation: the agent decides by itself what to do about each problem ----
+  let sumGn = 0n, done = 0, streamed = "", lastChannel = null, tokens = MAX_TOKENS, stopWhy = "";
+  const turnSecs = [];
   const t0 = Date.now();
   const stamp = String(Date.now());
-  const hb = startHeartbeat(ctx, cc, t.endpoint);
-
-  // what each kind of error gets before the turn is tried again
-  const heal = async (c, leftMs, ctl) => {
-    if (c.shrink && curTokens > MIN_TOKENS) { curTokens = Math.max(MIN_TOKENS, Math.floor(curTokens / 2)); console.log(`  repair: the miner hit its inference deadline, asking for at most ${curTokens} tokens from now on`); }
-    if (c.newId) { ctl.idSuffix++; console.log("  repair: using a new request id"); }
-    if (c.recover) { try { const r = await withTimeout(session.recover(), 60000, "recover"); console.log(`  repair: journal re-read (debited ${fmtFlop(r.debited || 0n)} FLOP, channels ${(r.channels || []).length})`); } catch (e) { console.log("  repair: recover failed: " + short(e && e.message ? e.message : e, 120)); } }
-    const fresh = await ensureChainFresh(ctx, Math.min(leftMs, c.chain ? 60000 : 15000));
-    if (!fresh) console.log("  repair: the chain head is still stale; trying anyway");
-    if (c.probe) {
-      const back = await waitMinerBack(cc, t.endpoint, Math.min(leftMs, 45000));
-      console.log(back ? "  repair: the miner answers again" : "  repair: the miner is still silent");
-    }
-  };
-
-  try {
-    for (let i = 0; i < TURNS; i++) {
-      const userText = i === 0 ? firstUser : `Question ${i + 1}: ${QUESTIONS[i % QUESTIONS.length]}`;
-      let envelope;
-      const turnStart = Date.now();
-      const res = await resilient(`turn ${i + 1}/${TURNS}`, async (ctl) => {
-        envelope = makeEnvelope(userText);
-        streamed = "";
-        const rid = `multi-${stamp}-${i}` + (ctl.idSuffix ? `-r${ctl.idSuffix}` : "");
-        return withTimeout(
-          session.turn(envelope, { requestId: rid, onText: (x) => { x = String(x); streamed = x.startsWith(streamed) ? x : streamed + x; } }),
-          TURN_RACE_SEC * 1000, `turn ${i + 1}`);
-      }, heal);
-      if (res.channelId !== lastChannel) noteChannel(res.channelId);
-      lastChannel = res.channelId;
-      const rc = res.receipt || {};
-      if (i === 0) console.log("receipt keys: " + Object.keys(rc).join(", "));
-      const gnKey = Object.keys(rc).find((k) => /^g_?n$/i.test(k));
-      const gn = gnKey && typeof rc[gnKey] === "bigint" ? rc[gnKey] : 0n;
-      sumGn += gn; done++;
-      if (TURN_TARGET_SEC > 0) {
-        const ct = Number(rc.completionTokens), lat = Number(rc.latencyMs);
-        const secs = i > 0 ? (Date.now() - turnStart) / 1000 : (lat > 0 ? lat / 1000 : NaN); // turn 1 includes opening the channel, so the miner's own latency is used there
-        if (ct > 0 && secs > 0) {
-          const cap = Math.max(MIN_TOKENS, Math.floor((ct / secs) * TURN_TARGET_SEC));
-          if (cap < curTokens) { console.log(`  adapt: ${ct} tokens in ${secs.toFixed(0)}s (${(ct / secs).toFixed(1)} tok/s); next turns capped at ${cap} tokens (was ${curTokens})`); curTokens = cap; }
+  for (let i = 0; i < TURNS && !live.gaveUp; i++) {
+    const userText = i === 0 ? firstUser : `Question ${i + 1}: ${QUESTIONS[i % QUESTIONS.length]}`;
+    const tTurn = Date.now();
+    let res = null, tries = 0, deadlineHits = 0, outageStart = null;
+    while (!res && !live.gaveUp) {
+      const envelope = makeEnvelope(userText, tokens);
+      streamed = ""; live.inTurn = true; live.lastFrame = Date.now();
+      try {
+        res = await guard(session.turn(envelope, { requestId: `multi-${stamp}-${i}-${tries}`, onText: (x) => { live.lastFrame = Date.now(); x = String(x); streamed = x.startsWith(streamed) ? x : streamed + x; } }));
+      } catch (e) {
+        const msg = String(e && e.message ? e.message : e);
+        tries++;
+        if (live.gaveUp) { stopWhy = "abandoned"; break; }
+        const kind = classify(msg);
+        if (kind === "connectivity") {
+          if (!outageStart) outageStart = Date.now();
+          if (Date.now() - outageStart > DEAD_AFTER_MS) { giveUp("could not reconnect within 5 minutes"); stopWhy = "no connection"; break; }
+          console.log(`turn ${i + 1}: connection problem (${short(msg, 140)}); reconnecting and trying the turn again`);
+          await waitConnected(api, Math.max(1000, DEAD_AFTER_MS - (Date.now() - outageStart)));
+          await sleep(retryAfter(msg) * 1000);
+          continue;
         }
-      }
-      console.log(`turn ${i + 1}/${TURNS} verified [+${Math.round((Date.now() - t0) / 1000)}s]: G_n ${gn}, total ${sumGn}, reply ${streamed.length} characters, context ${jsonSafe(envelope.messages).length} characters`);
-      if (!streamed.trim()) {
-        // the turn is paid and verified but carried no text: leave it out of the history and go on with the next question
-        if (++emptyStreak >= 2) { console.log("two empty replies in a row; the conversation stops here"); break; }
-        console.log("no reply text was streamed for this turn; going on with the next question");
-        continue;
-      }
-      emptyStreak = 0;
-      messages.push({ role: "user", content: userText }, { role: "assistant", content: streamed });
+        if (kind === "deadline" && deadlineHits < 2) {
+          deadlineHits++; tokens = Math.max(256, Math.floor(tokens / 2));
+          console.log(`turn ${i + 1}: the miner ran out of its own time; asking again for a shorter answer (${tokens} tokens)`);
+          continue;
+        }
+        stopWhy = `${kind}: ${short(msg, 200)}`;
+        console.log(`turn ${i + 1} cannot go on (${stopWhy}); the verified turns are settled instead`);
+        break;
+      } finally { live.inTurn = false; }
     }
-  } catch (e) {
-    const c = e && e.cls ? e.cls : classify(e);
-    fatal = c.kind;
-    console.log(`turn failed [${c.kind}]${e && e.gaveUp ? ` and stayed unreachable for ${RECONNECT_SEC}s: GIVING UP on this session` : ""}: ` + short(e && e.stack ? e.stack : e, 500));
-    if ((e && e.gaveUp) || ["deadline", "channel-limit", "no-offer"].includes(c.kind)) { markBad(t, "fail"); console.log(`  this miner is set aside for a few hours (${c.kind})`); }
+    if (!res) break;
+    if (res.channelId !== lastChannel) noteChannel(res.channelId);
+    lastChannel = res.channelId;
+    const rc = res.receipt || {};
+    if (i === 0) console.log("receipt keys: " + Object.keys(rc).join(", "));
+    const gnKey = Object.keys(rc).find((k) => /^g_?n$/i.test(k));
+    const gn = gnKey && typeof rc[gnKey] === "bigint" ? rc[gnKey] : 0n;
+    sumGn += gn; done++;
+    const secs = Math.round((Date.now() - tTurn) / 1000);
+    if (i > 0) turnSecs.push(secs); // the first turn also contains opening the channel
+    console.log(`turn ${i + 1}/${TURNS} verified [+${Math.round((Date.now() - t0) / 1000)}s, this turn ${secs}s]: G_n ${gn}, total ${sumGn}, reply ${streamed.length} characters, context ${jsonSafe(envelope0(messages, userText)).length} characters, max tokens ${tokens}`);
+    if (!streamed.trim()) { console.log("no reply text was streamed; the conversation cannot continue"); stopWhy = "empty reply"; break; }
+    messages.push({ role: "user", content: userText }, { role: "assistant", content: streamed });
+    // adapt to this miner's speed: slow turns get shorter answers, fast ones may grow back
+    if (i > 0 && secs > 100) tokens = Math.max(256, Math.floor(tokens * 0.75));
+    else if (i > 0 && secs < 50 && tokens < MAX_TOKENS) tokens = Math.min(MAX_TOKENS, Math.floor(tokens * 1.25));
   }
+  live.inTurn = false;
 
+  // ---- settlement: wait exactly as long as the miner's calibrated allowance needs, then close ----
+  const lastCh = session.live && session.live.channelId ? session.live.channelId : null;
+  if (done > 0 && !live.gaveUp) await waitAllowance(session, sumGn, live);
   let rep = null;
-  const closeLimit = TURN_TIMEOUT_SEC * 2 + 180;
-  console.log(`closing the channel: the SDK waits until the miner's allowance covers the verified work and the settlement is final (up to about ${closeLimit}s)`);
-  const hbClose = setInterval(() => console.log("  ... still closing"), 60000);
-  const closeEnd = Date.now() + closeLimit * 1000;
-  for (let k = 1; k <= 2 && !rep; k++) {
-    try { rep = await withTimeout(session.close(), Math.max(30000, closeEnd - Date.now()), "close"); }
-    catch (e) {
-      const c = classify(e);
-      console.log(`close failed (attempt ${k}) [${c.kind}]: ` + short(e && e.message ? e.message : e, 300));
-      if ((e && e.raceTimeout) || !c.retry || Date.now() > closeEnd - 45000) break;
-      await ensureChainFresh(ctx, 45000);
-      await sleep(5000);
-    }
-  }
-  if (!rep) { try { rep = await withTimeout(session.recover(), 120000, "recover"); console.log("close did not finish; the journal was re-read instead"); } catch (e) { console.log("recover after close failed: " + short(e && e.message ? e.message : e, 200)); } }
-  clearInterval(hbClose);
-  hb.stop();
+  console.log("closing the channel: settling the verified turns with the miner");
+  const hb = setInterval(() => console.log("  ... still closing"), 60000);
+  try { rep = await guard(session.close()); }
+  catch (e) { console.log("close did not complete: " + short(e && e.message ? e.message : e, 300)); }
+  clearInterval(hb);
   report("journal after close", rep);
+  let liveRec = rep && (rep.channels || []).find((c) => lastChannel && nc(c.channel || c.channelId || c.id || "") === nc(lastChannel));
+  let settled = !!liveRec && /closed|settled/i.test(String(liveRec.state || ""));
+  // the miner may still settle after the SDK stopped waiting: look at the chain until the channel is closed or its own window is over
+  if (!settled && done > 0 && lastChannel && !live.gaveUp) settled = await waitSettled(api, lastChannel, live);
+  cleanup();
+
   const debited = rep ? BigInt(rep.debited || 0n) - startDebited : 0n; // this run only
-  const live = rep && (rep.channels || []).find((c) => lastChannel && nc(c.channel || c.channelId || c.id || "") === nc(lastChannel));
-  const settled = !!live && /closed|settled/i.test(String(live.state || ""));
-  console.log(`${done} of ${TURNS} turns verified; total G_n ${sumGn}; voucher about ${(Number(sumGn) * 2e-8).toFixed(4)}; ${Math.round((Date.now() - t0) / 1000)}s; channel ${live ? String(live.state) : "unknown"}`);
+  const avg = turnSecs.length ? Math.round(turnSecs.reduce((a, b) => a + b, 0) / turnSecs.length) : null;
+  console.log(`${done} of ${TURNS} turns verified; total G_n ${sumGn}; voucher about ${(Number(sumGn) * 2e-8).toFixed(4)}; ${Math.round((Date.now() - t0) / 1000)}s; channel ${settled ? "closed" : liveRec ? String(liveRec.state) : "unknown"}`);
+  // learn from this run
+  if (settled) noteMiner(host, { badUntil: 0, badWhy: "", ...(avg ? { avgTurnSec: avg } : {}), okAt: Date.now() });
+  else if (done === 0 || stopWhy) {
+    const m = String(stopWhy).match(/minimum of ([0-9.]+) FLOP/i) || String(stopWhy).match(/minEscrowFlop"?\s*[:=]\s*"?([0-9.]+)/i);
+    noteMiner(host, m ? { minEscrow: Number(m[1]), badUntil: 0 } : { badUntil: Date.now() + BAD_HOURS * 3600e3, badWhy: short(stopWhy || "no verified turn", 80), ...(avg ? { avgTurnSec: avg } : {}) });
+  } else noteMiner(host, { badUntil: Date.now() + BAD_HOURS * 3600e3, badWhy: "channel not settled", ...(avg ? { avgTurnSec: avg } : {}) });
+
   if (done > 0 && settled) {
     console.log("SPEND OK");
     console.log(`miner: ${miner}`);
@@ -638,9 +460,59 @@ async function attempt(ctx, t) {
     console.log(`turns: ${done}; total G_n: ${sumGn}`);
     return { status: "ok", done, sumGn };
   }
-  if (fatal === "funds") return { status: "nofunds" };
   if (done > 0) console.log(`SESSION NOT SETTLED: ${done} turns were verified but the channel is not closed, so it will be refunded by timeout and its G_n will not count`);
   return { status: debited > 0n ? "cost" : "skip" };
+}
+
+// the messages as they were sent in this turn (history plus the new question), for the size line
+function envelope0(messages, userText) { return [...messages, { role: "user", content: userText }]; }
+
+// Wait until the miner's calibrated allowance (rate x elapsed blocks) covers the verified G_n, so that closing does not have to guess a time.
+async function waitAllowance(session, gnTotal, live) {
+  try {
+    const lv = session.live;
+    if (!lv || !session.rt || typeof session.rt.channel !== "function") return;
+    const first = await session.rt.channel(lv.channelId);
+    const ch = first.channel;
+    if (!ch || ch.state !== "Open") return;
+    const cap = ch.snapshotCap === null || ch.currentCap === null ? 0n : (ch.snapshotCap < ch.currentCap ? ch.snapshotCap : ch.currentCap);
+    if (cap <= 0n) return;
+    const needBlocks = (gnTotal + cap - 1n) / cap; // elapsed blocks needed: G_n <= cap x elapsed
+    if (needBlocks > ch.maxDuration) { console.log("the verified work is more than this channel can ever settle; closing with what is possible"); return; }
+    let lastLog = 0;
+    for (;;) {
+      if (live.gaveUp) return;
+      const r = await session.rt.channel(lv.channelId);
+      if (!r.channel || r.channel.state !== "Open") return;
+      const elapsed = r.block > ch.authoredOpenedAt ? r.block - ch.authoredOpenedAt : 1n;
+      if (elapsed >= needBlocks) return;
+      if (r.block > ch.openedAt + ch.maxDuration) return;
+      const left = Number((needBlocks - elapsed) * (session.rt.blockMs || 1500n)) / 1000;
+      if (Date.now() - lastLog > 30000) { lastLog = Date.now(); console.log(`waiting for the miner's allowance to cover the verified work: about ${Math.round(left)}s more`); }
+      await sleep(5000);
+    }
+  } catch (e) { console.log("allowance check skipped: " + short(e && e.message ? e.message : e, 160)); }
+}
+
+// After closing: watch the chain until the channel is closed (the miner settled late) or its own window is over.
+async function waitSettled(api, channelId, live) {
+  let lastLog = 0;
+  for (;;) {
+    if (live.gaveUp) return false;
+    try {
+      const raw = await api.query.computeChannel.channels(channelId);
+      if (raw.isNone) return false;
+      const h = raw.unwrap().toHuman();
+      const sf = h && h.state;
+      const name = typeof sf === "string" ? sf : Object.keys(sf || {})[0] || "unknown";
+      if (/Closed|Settled/i.test(name)) { console.log("the channel is closed on chain: settled"); return true; }
+      const end = Number(String(h.openedAt || "0").replace(/,/g, "")) + Number(String((h.sla && h.sla.maxDuration) || "0").replace(/,/g, ""));
+      const head = (await api.rpc.chain.getHeader()).number.toNumber();
+      if (end && head > end) return false;
+      if (Date.now() - lastLog > 60000) { lastLog = Date.now(); console.log(`channel is ${name} on chain; waiting for the miner to settle (window ends in about ${end ? Math.max(0, end - head) : "?"} blocks)`); }
+    } catch {}
+    await sleep(10000);
+  }
 }
 
 async function main() {
@@ -680,28 +552,21 @@ async function main() {
   const ctx = { api, pair, cc, Submitter, genesis, pass: 1 };
   // Hunt for a free slot: go round the candidates again and again (HTTP only, nothing is bought) until one can take the session.
   // A miner is dropped from the hunt when it can never fit (minimum escrow too high, too few turns, no offer route) or fails twice.
-  const entries = targets.map((t) => ({ t, dead: false, fails: 0 }));
+  const statsAll = loadStats();
+  const speedOf = (t) => { const x = statsAll[hostOf(t.endpoint)]; return x && x.avgTurnSec ? x.avgTurnSec : 100; };
+  const entries = targets.map((t) => ({ t, dead: false, fails: 0 })).sort((x, y) => speedOf(x.t) - speedOf(y.t)); // faster miners first (stable: unknown ones keep the ranking order)
   const deadline = Date.now() + (SEND ? HUNT_SEC : 0) * 1000;
   let costly = 0, result = null, stopAll = false;
   while (!result && !stopAll) {
     let retry = false;
     for (const e of entries) {
       if (e.dead) continue;
-      // the websocket may have dropped between two miners: give the library a few seconds to reconnect, then make a new connection
-      for (let w = 0; w < 4 && !ctx.api.isConnected; w++) await sleep(2000);
-      if (!ctx.api.isConnected) {
-        console.log("the chain websocket is down; making a new connection");
-        try { await ctx.api.disconnect(); } catch {}
-        const na = await connectApi(true);
-        if (!na) { console.log("no websocket right now; trying again shortly"); retry = true; await sleep(5000); continue; }
-        ctx.api = na;
-      }
       let r;
       try { r = await attempt(ctx, e.t); }
       catch (err) { console.log("attempt failed: " + short(err && err.stack ? err.stack : err, 300)); r = { status: "skip", transient: true }; }
       if (r.status === "ok") { result = r; break; }
       if (r.status === "nofunds") { stopAll = true; break; }
-      if (r.status === "cost") { markBad(e.t, "fail"); e.dead = true; costly++; if (costly >= 2) { console.log("two sessions in a row cost money without a settled result: stopping this pass"); stopAll = true; break; } }
+      if (r.status === "cost") { costly++; if (costly >= 2) { console.log("two sessions in a row cost money without a settled result: stopping this pass"); stopAll = true; break; } }
       if (r.status === "skip") {
         if (!r.transient) e.dead = true;
         else if ((e.fails += (r.weight || 1)) >= 40) e.dead = true;
@@ -713,7 +578,7 @@ async function main() {
     console.log(`no free slot yet: ${entries.filter((e) => !e.dead).length} miner(s) still in the hunt; trying again (${Math.max(0, Math.round((deadline - Date.now()) / 1000))}s left)`);
     await sleep(5000);
   }
-  try { await ctx.api.disconnect(); } catch {}
+  try { await api.disconnect(); } catch {}
   if (!result) console.log("SOFT STOP: no miner could run a multi-turn session in this pass; will try again");
 }
 
