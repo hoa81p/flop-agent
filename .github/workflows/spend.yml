@@ -150,6 +150,9 @@ jobs:
           MULTI_TURNS: ${{ vars.MULTI_TURNS }}
           REFUND_MAX_WAIT_SEC: ${{ vars.REFUND_MAX_WAIT_SEC }}
           MULTI_MAX_TOKENS: ${{ vars.MULTI_MAX_TOKENS }}
+          RECONNECT_SEC: ${{ vars.RECONNECT_SEC }}
+          HEARTBEAT_SEC: ${{ vars.HEARTBEAT_SEC }}
+          CONFIRM_OFFER: ${{ vars.CONFIRM_OFFER }}
           MULTI_MAX_ESCROW_FLOP: ${{ vars.MULTI_MAX_ESCROW_FLOP }}
           MULTI_HUNT_SEC: ${{ vars.MULTI_HUNT_SEC }}
           TABLE_CHARS_MT: ${{ vars.TABLE_CHARS_MT }}
