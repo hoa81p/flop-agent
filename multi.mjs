@@ -12,7 +12,8 @@
 // Output lines: "SPEND OK ..." / "PAUSED: ..." / "SOFT STOP: ..." / "MULTI STOP: ..." and "CHANNEL: 0x..." for every channel seen.
 //
 // Environment: AGENT_WALLET_SEED, SEND, and optionally
-//   ENDPOINT / MODEL / MINER      manual target (the miner address is read from the miner itself when empty)
+//   ENDPOINT / MODEL / MINER      manual target: MINER and MODEL may be empty, both are read from the miner itself
+//   ABANDON_CHECKPOINT (0)        1 = leave the channel waiting for a resume (refund by timeout) and try another miner
 //   MULTI_TURNS (8)               turns in the one channel
 //   MULTI_MAX_TOKENS (8)          completion tokens per turn         TABLE_CHARS_MT (48000)  size of the table in EVERY turn
 //   MULTI_MAX_ESCROW_FLOP (3)     most one channel may lock          RESERVE_FLOP (3)        FLOP kept free for refund fees
@@ -560,7 +561,6 @@ async function waitSettled(api, channelId, live) {
 }
 
 async function main() {
-  if (!AUTO && !MODEL_ENV) stop("MODEL is required together with ENDPOINT");
   const phrase = (env.AGENT_WALLET_SEED || "").trim().split(/\s+/).join(" ");
   if (!phrase) stop("AGENT_WALLET_SEED is not set");
   await cryptoWaitReady();
@@ -568,11 +568,39 @@ async function main() {
   const pair = new Keyring({ type: "sr25519", ss58Format: 42 }).addFromMnemonic(phrase);
   console.log("Wallet address:", pair.address);
 
+  const cc = sdk.computeChannel;
+  if (!cc || !cc.LongSession || !cc.FileSpendJournal) stop("this SDK has no computeChannel.LongSession / FileSpendJournal");
+  const Submitter = cc.FlopChainSubmitter || sdk.FlopChainSubmitter;
+  if (!Submitter) stop("FlopChainSubmitter is not exported by this SDK");
+
+  // manual miner without MODEL: read the model slug from the miner's own signed proof
+  let manualModel = MODEL_ENV;
+  if (!AUTO && !manualModel) {
+    try {
+      const req = await cc.requestSessionInfoProof(ENDPOINT);
+      const p = (req.proof && req.proof.proof) || req.proof || {};
+      const mi = p.model_identity || p.modelIdentity || {};
+      manualModel = String(mi.requested_slug || mi.requestedSlug || mi.registry_model || mi.registryModel || "");
+      if (manualModel) console.log(`model read from the miner: ${manualModel}`);
+    } catch (e) { console.log("could not read the model from the miner: " + short(e && e.message ? e.message : e, 160)); }
+    if (!manualModel) stop("MODEL is empty and the miner did not tell its model; set MODEL");
+  }
+
   // an unfinished channel from an earlier run?
   let ck = loadCkpt();
   if (ck && !ckptAlive(ck)) {
     if (ck.turnsDone < TURNS) { console.log(`the checkpointed channel ${ck.channelId} is past its window: it will be refunded by timeout`); addPending(ck.channelId); }
     clearCkpt(); ck = null;
+  }
+  // a NEW miner was asked for (ENDPOINT / auto + ABANDON_CHECKPOINT) while a channel waits to be resumed
+  if (SEND && ck && (env.ABANDON_CHECKPOINT === "1" || (!AUTO && hostOf(ENDPOINT) !== ck.host))) {
+    if (env.ABANDON_CHECKPOINT === "1") {
+      console.log(`ABANDON_CHECKPOINT=1: channel ${ck.channelId} (${ck.turnsDone} of ${TURNS} turns) is left; it is refunded by timeout (its G_n does not count) and the spend agent picks it up for the refund`);
+      addPending(ck.channelId); clearCkpt(); ck = null;
+    } else {
+      console.log(`SOFT STOP: channel ${ck.channelId} at ${ck.host} still waits to be resumed (${ck.turnsDone} of ${TURNS} turns). Trying another miner would lock a second escrow. Run again without ENDPOINT to resume it, or set ABANDON_CHECKPOINT=1 to leave it and try the new miner.`);
+      process.exit(0);
+    }
   }
   const resumeOnly = SEND && !!ck;
 
@@ -584,13 +612,8 @@ async function main() {
   } else if (AUTO) {
     try { targets = JSON.parse(readFileSync(".candidates.json", "utf8")); } catch { targets = []; }
     if (!targets.length) stop("auto mode needs .candidates.json (run spend.mjs with CANDIDATES_ONLY=1 first)", 0);
-  } else targets = [{ endpoint: ENDPOINT, model: MODEL_ENV, miner: MINER_ENV }];
+  } else targets = [{ endpoint: ENDPOINT, model: manualModel, miner: MINER_ENV }];
   console.log(`Mode: ${SEND ? "WILL PAY" : "dry run (nothing is bought)"}; ${resumeOnly ? "resume" : AUTO ? `auto, ${targets.length} candidate miner(s)` : "manual miner"}; ${TURNS} turns; escrow ceiling ${MAX_ESCROW_FLOP} FLOP; max tokens ${MAX_TOKENS}; table ${TABLE_CHARS} characters per turn; window ${WINDOW_SEC}s`);
-
-  const cc = sdk.computeChannel;
-  if (!cc || !cc.LongSession || !cc.FileSpendJournal) stop("this SDK has no computeChannel.LongSession / FileSpendJournal");
-  const Submitter = cc.FlopChainSubmitter || sdk.FlopChainSubmitter;
-  if (!Submitter) stop("FlopChainSubmitter is not exported by this SDK");
 
   const api = await connectApi();
   const genesis = api.genesisHash.toHex();
