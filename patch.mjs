@@ -32,6 +32,9 @@ patch("spend.mjs", [
   ["if (deadline && bestNum <= deadline + 2) {", GAS_CHECK + "if (deadline && bestNum <= deadline + 2) {"],
   ["dropPending(p.cid);\n    if (r === \"failed\")", "dropPending(p.cid);\n    if (r === \"uneconomic\") continue;\n    if (r === \"failed\")"],
   ["if (r === \"failed\" || r === \"pending\") {", "if (r === \"uneconomic\") continue;\n        if (r === \"failed\" || r === \"pending\") {"],
+  // chế độ nhiều lượt: bỏ miner hay bị hoàn tiền / quá hạn (dưới 80% phiên được trả, hoặc hơn 2 lỗi trong 10 phiên gần nhất)
+  ["const out = list.slice(0, 30).map(",
+   "const settles = list.filter((c) => Number(c.ratio || 0) >= 0.8 && (c.recent10Bad || 0) <= 2);\n    console.log(`settle filter: ${settles.length} of ${list.length} miner(s) kept`);\n    const out = (settles.length ? settles : list).slice(0, 30).map("],
 ]);
 
 patch("multi.mjs", [
@@ -53,4 +56,6 @@ patch("multi.mjs", [
   ["if (kind === \"deadline\" && deadlineHits < 2) {",
    "if (/finalized head is/i.test(msg) && tries <= 12) { console.log(`turn ${i + 1}: RPC is behind, waiting 15s`); await sleep(15000); continue; }\n        if (kind === \"deadline\" && deadlineHits < 2) {"],
   ["if (!resuming && known.badUntil && known.badUntil > Date.now())", "if (!resuming && known.badUntil && known.badUntil > Date.now() && !/finalized head/i.test(known.badWhy || \"\"))"],
+  // miner nhận việc mà không chốt channel: né 72 giờ
+  ["badUntil: Date.now() + BAD_HOURS * 3600e3, badWhy: \"channel not settled\"", "badUntil: Date.now() + 72 * 3600e3, badWhy: \"channel not settled\""],
 ]);
