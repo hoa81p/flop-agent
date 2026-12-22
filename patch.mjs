@@ -38,4 +38,7 @@ patch("multi.mjs", [
   ["status: debited > 0n ? \"cost\" : \"skip\"", "status: opens > 0 ? \"cost\" : \"skip\""],
   ["console.log(\"two sessions in a row cost money without a settled result: stopping this pass\");",
    "console.log(\"BOTH SESSIONS FAILED\");"],
+  // lỗi giữa chừng: tạm dừng và giữ channel, chỉ đóng khi đủ lượt hoặc hết budget
+  ["if (live.gaveUp && done > 0 && done < TURNS) return pause(live.why || stopWhy);",
+   "if (done > 0 && done < TURNS && (live.gaveUp || (stopWhy && !stopWhy.startsWith(\"finish\")))) return pause(live.why || stopWhy);"],
 ]);
