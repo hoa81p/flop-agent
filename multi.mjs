@@ -269,7 +269,7 @@ async function attempt(ctx, t) {
   // 1) PROBE the miner BEFORE any channel is opened: its own offer (free slot, minimum escrow, turns, window) ...
   const po = await probeOffer(t.endpoint);
   const offer = po.offer;
-  if (!offer && AUTO && !resuming) return skip(`no signed offer right now (${po.why})`, !/HTTP 404/.test(po.why), /no answer|HTTP 50[0-9]/.test(po.why) && !/HTTP 503/.test(po.why) ? 10 : 1);
+  if (!offer && !resuming && (AUTO || /HTTP 503/.test(po.why))) return skip(`no signed offer right now (${po.why})`, !/HTTP 404/.test(po.why), /no answer|HTTP 50[0-9]/.test(po.why) && !/HTTP 503/.test(po.why) ? 10 : 1);
   let floor = offer ? offer.minEscrow : 0n;
   if (MIN_ESCROW_ENV > 0 && flopToPlanck(MIN_ESCROW_ENV) > floor) floor = flopToPlanck(MIN_ESCROW_ENV);
   if (known.minEscrow && flopToPlanck(known.minEscrow) > floor) floor = flopToPlanck(known.minEscrow);
