@@ -19,6 +19,10 @@ on:
         description: "Turns you want in one channel"
         required: true
         default: "8"
+      watch_min:
+        description: "Keep probing until a miner is OK, at most this many minutes (0 = probe once)"
+        required: true
+        default: "0"
 
 permissions:
   contents: read
@@ -31,7 +35,7 @@ concurrency:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -45,4 +49,5 @@ jobs:
           MAX_ESCROW: ${{ inputs.max_escrow }}
           MIN_WINDOW: ${{ inputs.min_window }}
           TURNS: ${{ inputs.turns }}
+          WATCH_MIN: ${{ inputs.watch_min }}
         run: node probe.mjs
