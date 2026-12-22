@@ -40,7 +40,7 @@ patch("multi.mjs", [
    "console.log(\"BOTH SESSIONS FAILED\");"],
   // miner bận: chờ 60 giây rồi thử lại NGAY TRONG lần chạy này (tối đa khoảng 10 lần), hết thì đóng channel để chốt các lượt đã verify
   ["if (kind === \"deadline\" && deadlineHits < 2) {",
-   "if (/gpu_busy|bare open/i.test(msg) && tries <= 10) { console.log(`turn ${i + 1}: miner busy, waiting 60s`); await sleep(60000); continue; }\n        if (kind === \"deadline\" && deadlineHits < 2) {"],
+   "if (/gpu_busy|bare open/i.test(msg) && done > 0 && tries <= 10) { console.log(`turn ${i + 1}: miner busy, waiting 60s`); await sleep(60000); continue; }\n        if (kind === \"deadline\" && deadlineHits < 2) {"],
   // SDK không nối lại được channel ở lần chạy mới: không resume nữa, channel cũ để hoàn tiền theo timeout
   ["const ckptAlive = (c) => !!c &&", "const ckptAlive = (c) => false && !!c &&"],
 ]);
