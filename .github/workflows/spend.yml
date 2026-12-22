@@ -25,7 +25,7 @@ concurrency:
 jobs:
   spend:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
@@ -87,6 +87,14 @@ jobs:
           key: flop-journal-${{ github.run_id }}
           restore-keys: flop-journal-
 
+      - name: Restore checkpoint
+        if: steps.gate.outputs.skip != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .multi-checkpoint.json
+          key: multi-ckpt-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: multi-ckpt-
+
       - name: Lock down journal
         if: steps.gate.outputs.skip != 'true'
         run: |
@@ -131,14 +139,21 @@ jobs:
         run: |
           set +e
           rm -f .spend-state.json
+          has_ckpt() { grep -q '"channelId"' .multi-checkpoint.json 2>/dev/null; }
           if [ "$SESSION_MODE" = "multi" ] && [ "$SEND" = "true" ]; then
             rm -f .candidates.json
-            CANDIDATES_ONLY=1 node spend.mjs 2>&1 | tee out.txt
-            code=${PIPESTATUS[0]}
-            if [ "$code" = "0" ] && grep -q '^CANDIDATES OK' out.txt; then
-              node multi.mjs 2>&1 | tee out2.txt
+            if has_ckpt; then
+              # còn channel dở: resume thẳng, không cần tìm miner mới
+              node multi.mjs 2>&1 | tee out.txt
               code=${PIPESTATUS[0]}
-              cat out2.txt >> out.txt
+            else
+              CANDIDATES_ONLY=1 node spend.mjs 2>&1 | tee out.txt
+              code=${PIPESTATUS[0]}
+              if [ "$code" = "0" ] && grep -q '^CANDIDATES OK' out.txt; then
+                node multi.mjs 2>&1 | tee out2.txt
+                code=${PIPESTATUS[0]}
+                cat out2.txt >> out.txt
+              fi
             fi
           else
             node spend.mjs 2>&1 | tee out.txt
@@ -146,8 +161,11 @@ jobs:
           fi
           if [ "$SEND" != "true" ]; then exit $code; fi
 
-          # refund what is worth refunding (escrow above gas)
-          DRAIN_ONLY=1 node spend.mjs 2>&1 | tee drain.txt
+          # refund what is worth refunding (escrow above gas); không refund khi còn channel chờ resume
+          : > drain.txt
+          if ! has_ckpt; then
+            DRAIN_ONLY=1 node spend.mjs 2>&1 | tee drain.txt
+          fi
           left=$(cat out.txt drain.txt | grep '^UNRESOLVED CHANNELS:' | grep -oE '0x[0-9a-fA-F]{64}' | sort -u | tr '\n' ' ')
           [ -n "$left" ] && echo "::warning::recover by hand: $left"
           rm -f .pending-channels.json
@@ -196,10 +214,18 @@ jobs:
           runs=$(gh run list --workflow spend.yml --limit 100 --json createdAt --jq '[.[] | select((.createdAt|fromdateiso8601) > (now-7200))] | length')
           [ "${runs:-0}" -gt 20 ] && exit 0
           if grep -qE 'fee multiplier is above the ceiling|cannot read the network open fee|above the limit' out.txt; then sleep 600
+          elif grep -qE '^SOFT STOP: (paused|the miner of the checkpointed)' out.txt; then sleep 120
           elif grep -q 'fee burn limit reached' out.txt; then sleep 120
           elif grep -q 'no miner could run a multi-turn session' out.txt; then sleep 30
           fi
           gh workflow run spend.yml -f send=true -f auto=true -f max_flop=all -f session_mode="$SESSION_MODE"
+
+      - name: Save checkpoint
+        if: always() && steps.gate.outputs.skip != 'true' && hashFiles('.multi-checkpoint.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .multi-checkpoint.json
+          key: multi-ckpt-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Save journal
         if: always() && steps.gate.outputs.skip != 'true'
