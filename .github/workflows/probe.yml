@@ -1,0 +1,48 @@
+name: FLOP Testnet probe miners
+
+on:
+  workflow_dispatch:
+    inputs:
+      hosts:
+        description: "Hosts or URLs, separated by spaces, commas or new lines"
+        required: true
+        default: "miner.flopturnriver.dev miner3.flopturnriver.dev miner4.flopturnriver.dev miner18.flopturnriver.dev granbluefantasy.eu"
+      max_escrow:
+        description: "Highest minimum escrow you accept (FLOP)"
+        required: true
+        default: "3"
+      min_window:
+        description: "Shortest window you accept (seconds)"
+        required: true
+        default: "3600"
+      turns:
+        description: "Turns you want in one channel"
+        required: true
+        default: "8"
+
+permissions:
+  contents: read
+
+# Free and read-only: it uses no wallet, so it can run next to the spend jobs.
+concurrency:
+  group: flop-probe
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Probe the miners (nothing is bought)
+        env:
+          HOSTS: ${{ inputs.hosts }}
+          MAX_ESCROW: ${{ inputs.max_escrow }}
+          MIN_WINDOW: ${{ inputs.min_window }}
+          TURNS: ${{ inputs.turns }}
+        run: node probe.mjs
