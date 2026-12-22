@@ -8,6 +8,7 @@
 //   MIN_WINDOW     shortest window in seconds you accept                (default 3600)
 //   TURNS          turns you want in one channel                        (default 8)
 //   MAX_PROOF_MS   slowest accepted info-proof answer in milliseconds   (default 8000)
+//   WATCH_MIN      keep probing every WATCH_GAP_SEC seconds (default 20) until a miner is OK, for at most this many minutes (default 0 = once)
 //   PROBE_ALLOW_INSECURE=1  allow http/localhost (for local tests only)
 import { randomBytes } from "node:crypto";
 import { appendFileSync } from "node:fs";
@@ -120,7 +121,19 @@ if (!bases.length) { console.error("PROBE STOP: HOSTS has no valid public https 
 if (rejected.length) console.log("ignored (not a public https host): " + rejected.join(" "));
 
 console.log(`probing ${bases.length} miner(s); accepted: minEscrow <= ${MAX_ESCROW} FLOP, window >= ${MIN_WINDOW}s, turns >= ${TURNS}, proof <= ${MAX_PROOF_MS} ms`);
-const results = await pool(bases, 6, probe);
+const WATCH_SEC = Math.floor(num(env.WATCH_MIN, 0) * 60);
+const WATCH_GAP_MS = Math.floor(num(env.WATCH_GAP_SEC, 20) * 1000);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const tWatch = Date.now();
+let results, round = 0;
+for (;;) {
+  round++;
+  results = await pool(bases, 6, probe);
+  if (!WATCH_SEC || results.some((r) => r.verdict === "OK") || Date.now() - tWatch > WATCH_SEC * 1000) break;
+  console.log(`round ${round}: ${results.filter((r) => r.verdict === "BUSY").length} busy, none fits yet; trying again in ${Math.round(WATCH_GAP_MS / 1000)}s`);
+  await sleep(WATCH_GAP_MS);
+}
+if (round > 1) console.log(`(${round} rounds, ${Math.round((Date.now() - tWatch) / 1000)}s)`);
 const rank = { OK: 0, BUSY: 1, FAIL: 2 };
 results.sort((a, b) => rank[a.verdict] - rank[b.verdict] || (a.minEscrow ?? 1e9) - (b.minEscrow ?? 1e9));
 
