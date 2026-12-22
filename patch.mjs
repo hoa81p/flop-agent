@@ -49,4 +49,8 @@ patch("multi.mjs", [
   const favs = prefer.map((u) => ({ endpoint: u, model: (targets.find((t) => hostOf(t.endpoint) === hostOf(u)) || {}).model || MODEL_ENV || "qwen/qwen3-14b", miner: "" }));
   const others = targets.filter((t) => !favs.some((f) => hostOf(f.endpoint) === hostOf(t.endpoint))).sort((x, y) => speedOf(x) - speedOf(y));
   const entries = [...favs, ...others].map((t) => ({ t, dead: false, fails: 0 }));`],
+  // RPC chậm (finalized head cũ) là lỗi máy chủ blockchain: chờ 15 giây rồi thử lại, và không né miner vì lỗi này
+  ["if (kind === \"deadline\" && deadlineHits < 2) {",
+   "if (/finalized head is/i.test(msg) && tries <= 12) { console.log(`turn ${i + 1}: RPC is behind, waiting 15s`); await sleep(15000); continue; }\n        if (kind === \"deadline\" && deadlineHits < 2) {"],
+  ["if (!resuming && known.badUntil && known.badUntil > Date.now())", "if (!resuming && known.badUntil && known.badUntil > Date.now() && !/finalized head/i.test(known.badWhy || \"\"))"],
 ]);
