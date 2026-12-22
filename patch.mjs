@@ -58,4 +58,12 @@ patch("multi.mjs", [
   ["if (!resuming && known.badUntil && known.badUntil > Date.now())", "if (!resuming && known.badUntil && known.badUntil > Date.now() && !/finalized head/i.test(known.badWhy || \"\"))"],
   // miner nhận việc mà không chốt channel: né 72 giờ
   ["badUntil: Date.now() + BAD_HOURS * 3600e3, badWhy: \"channel not settled\"", "badUntil: Date.now() + 72 * 3600e3, badWhy: \"channel not settled\""],
+  // mất kết nối khi đang chờ hạn mức: chờ nối lại rồi kiểm tra tiếp, không bỏ qua
+  ["const first = await session.rt.channel(lv.channelId);",
+   "let first; for (let k = 0; ; k++) { try { first = await session.rt.channel(lv.channelId); break; } catch (e) { if (k >= 60) throw e; await sleep(10000); } }"],
+  ["const r = await session.rt.channel(lv.channelId);",
+   "let r; try { r = await session.rt.channel(lv.channelId); } catch (e) { await sleep(10000); continue; }"],
+  // đóng channel thất bại vì mất kết nối: nối lại rồi đóng lại
+  ["rep = await guard(session.close());",
+   "for (let k = 0; ; k++) { try { await waitConnected(api, 120000); rep = await guard(session.close()); break; } catch (e) { if (k >= 8 || classify(e && e.message ? e.message : e) !== \"connectivity\") throw e; console.log(\"close: no connection, trying again in 20s\"); await sleep(20000); } }"],
 ]);
