@@ -38,7 +38,9 @@ patch("multi.mjs", [
   ["status: debited > 0n ? \"cost\" : \"skip\"", "status: opens > 0 ? \"cost\" : \"skip\""],
   ["console.log(\"two sessions in a row cost money without a settled result: stopping this pass\");",
    "console.log(\"BOTH SESSIONS FAILED\");"],
-  // lỗi giữa chừng: tạm dừng và giữ channel, chỉ đóng khi đủ lượt hoặc hết budget
-  ["if (live.gaveUp && done > 0 && done < TURNS) return pause(live.why || stopWhy);",
-   "if (done > 0 && done < TURNS && (live.gaveUp || (stopWhy && !stopWhy.startsWith(\"finish\")))) return pause(live.why || stopWhy);"],
+  // miner bận: chờ 60 giây rồi thử lại NGAY TRONG lần chạy này (tối đa khoảng 10 lần), hết thì đóng channel để chốt các lượt đã verify
+  ["if (kind === \"deadline\" && deadlineHits < 2) {",
+   "if (/gpu_busy|bare open/i.test(msg) && tries <= 10) { console.log(`turn ${i + 1}: miner busy, waiting 60s`); await sleep(60000); continue; }\n        if (kind === \"deadline\" && deadlineHits < 2) {"],
+  // SDK không nối lại được channel ở lần chạy mới: không resume nữa, channel cũ để hoàn tiền theo timeout
+  ["const ckptAlive = (c) => !!c &&", "const ckptAlive = (c) => false && !!c &&"],
 ]);
