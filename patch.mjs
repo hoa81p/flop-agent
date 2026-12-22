@@ -65,5 +65,5 @@ patch("multi.mjs", [
    "let r; try { r = await session.rt.channel(lv.channelId); } catch (e) { await sleep(10000); continue; }"],
   // đóng channel thất bại vì mất kết nối: nối lại rồi đóng lại
   ["rep = await guard(session.close());",
-   "for (let k = 0; ; k++) { try { await waitConnected(api, 120000); rep = await guard(session.close()); break; } catch (e) { if (k >= 8 || classify(e && e.message ? e.message : e) !== \"connectivity\") throw e; console.log(\"close: no connection, trying again in 20s\"); await sleep(20000); } }"],
+   "for (let k = 0; ; k++) { try { await waitConnected(api, 120000); rep = await guard(session.close()); break; } catch (e) { if (k >= 40 || classify(e && e.message ? e.message : e) !== \"connectivity\") throw e; console.log(\"close: no connection, trying again in 20s\"); await sleep(20000); } }"],
 ]);
