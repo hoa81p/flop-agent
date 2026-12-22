@@ -43,4 +43,10 @@ patch("multi.mjs", [
    "if (/gpu_busy|bare open/i.test(msg) && done > 0 && tries <= 10) { console.log(`turn ${i + 1}: miner busy, waiting 60s`); await sleep(60000); continue; }\n        if (kind === \"deadline\" && deadlineHits < 2) {"],
   // SDK không nối lại được channel ở lần chạy mới: không resume nữa, channel cũ để hoàn tiền theo timeout
   ["const ckptAlive = (c) => !!c &&", "const ckptAlive = (c) => false && !!c &&"],
+  // PREFER_MINERS: địa chỉ https của miner ruột, luôn thử trước (cách nhau bằng dấu cách hoặc dấu phẩy)
+  ["const entries = targets.map((t) => ({ t, dead: false, fails: 0 })).sort((x, y) => speedOf(x.t) - speedOf(y.t));",
+   `const prefer = AUTO && !resumeOnly ? [...new Set(String(env.PREFER_MINERS || "").split(/[\\s,]+/).map((u) => u.replace(/\\/+$/, "")).filter((u) => u.startsWith("https://")))] : [];
+  const favs = prefer.map((u) => ({ endpoint: u, model: (targets.find((t) => hostOf(t.endpoint) === hostOf(u)) || {}).model || MODEL_ENV || "qwen/qwen3-14b", miner: "" }));
+  const others = targets.filter((t) => !favs.some((f) => hostOf(f.endpoint) === hostOf(t.endpoint))).sort((x, y) => speedOf(x) - speedOf(y));
+  const entries = [...favs, ...others].map((t) => ({ t, dead: false, fails: 0 }));`],
 ]);
