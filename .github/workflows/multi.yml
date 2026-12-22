@@ -21,9 +21,9 @@ on:
         required: true
         default: "qwen/qwen3-14b"
       turns:
-        description: "Number of turns in the one channel"
+        description: "Number of turns in the one channel (keep the same when resuming)"
         required: true
-        default: "11"
+        default: "8"
       escrow_flop:
         description: "Escrow ceiling of the one channel (FLOP); raised to the miner's own minimum when that is higher"
         required: true
@@ -31,20 +31,20 @@ on:
       max_tokens:
         description: "Completion tokens per turn"
         required: true
-        default: "1024"
+        default: "8"
 
 permissions:
   contents: read
 
-# Own queue: it does not wait for the long spend job. Pause the spend job while you test, both use the same wallet.
+# Same queue as the spend job: both use the same wallet, so they never run at the same time.
 concurrency:
-  group: flop-multi
+  group: flop-spend
   cancel-in-progress: false
 
 jobs:
   multi:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
@@ -52,11 +52,12 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Install libraries (polkadot-js and the official FLOP SDK)
+      - name: Install libraries and apply patch
         run: |
           npm init -y >/dev/null
           npm install --no-audit --no-fund @polkadot/api @polkadot/keyring @polkadot/util @polkadot/util-crypto @flop-labs/sdk
           npm ls @flop-labs/sdk --depth=0 || true
+          node patch.mjs
 
       - name: Restore the spend journal of earlier runs
         uses: actions/cache/restore@v4
@@ -67,6 +68,13 @@ jobs:
           key: flop-journal-${{ github.run_id }}
           restore-keys: |
             flop-journal-
+
+      - name: Restore checkpoint
+        uses: actions/cache/restore@v4
+        with:
+          path: .multi-checkpoint.json
+          key: manual-ckpt-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: manual-ckpt-
 
       - name: Remove stale journal locks (only one job uses the wallet at a time)
         run: |
@@ -94,7 +102,15 @@ jobs:
           code=${PIPESTATUS[0]}
           echo "---- channels seen (hand any that is not settled to the recover workflow):"
           grep '^CHANNEL: ' out.txt | sort -u
+          if grep -q '^PAUSED:' out.txt; then echo "::warning::PAUSED - run this workflow again with the same inputs to resume"; fi
           exit $code
+
+      - name: Save checkpoint
+        if: always() && hashFiles('.multi-checkpoint.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .multi-checkpoint.json
+          key: manual-ckpt-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Refund channels the journal marked orphaned (needs recover.mjs in the repo root)
         if: always()
@@ -105,6 +121,7 @@ jobs:
         run: |
           set +e
           if [ ! -f out.txt ]; then exit 0; fi
+          if grep -q '"channelId"' .multi-checkpoint.json 2>/dev/null; then echo "a channel is waiting to be resumed: no refund now"; exit 0; fi
           chs=$(grep '"state":"orphaned"' out.txt | grep -oE '"channel":"0x[0-9a-fA-F]{64}"' | grep -oE '0x[0-9a-fA-F]{64}' | sort -u)
           if [ -z "$chs" ]; then echo "no orphaned channel"; exit 0; fi
           if [ ! -f recover.mjs ]; then echo "recover.mjs is not in the repo: refund these with the recover workflow: $chs"; exit 0; fi
