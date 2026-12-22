@@ -125,10 +125,11 @@ jobs:
           MAX_CHAIN_PER_DAY: ${{ vars.MAX_CHAIN_PER_DAY }}
           SLOW_SECONDS: ${{ vars.SLOW_SECONDS }}
           SLOW_DAYS: ${{ vars.SLOW_DAYS }}
-          MULTI_TURNS: ${{ vars.MULTI_TURNS }}
+          MULTI_TURNS: ${{ vars.MULTI_TURNS || '4' }}
           MULTI_MAX_TOKENS: ${{ vars.MULTI_MAX_TOKENS }}
           MULTI_MAX_ESCROW_FLOP: ${{ vars.MULTI_MAX_ESCROW_FLOP }}
           MULTI_HUNT_SEC: ${{ vars.MULTI_HUNT_SEC }}
+          MIN_WINDOW_SEC: ${{ vars.MIN_WINDOW_SEC || '1800' }}
           TABLE_CHARS_MT: ${{ vars.TABLE_CHARS_MT }}
           INDEXER_URL: ${{ vars.INDEXER_URLS }}
           INDEXER_URLS: ${{ vars.INDEXER_URLS }}
