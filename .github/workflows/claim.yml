@@ -37,7 +37,7 @@ concurrency:
 jobs:
   claim:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -128,7 +128,7 @@ jobs:
 
       - name: Run claim
         if: steps.gate.outputs.skip != 'true'
-        timeout-minutes: 12
+        timeout-minutes: 35
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
           AUTO: ${{ inputs.auto }}
@@ -138,6 +138,7 @@ jobs:
           CLAIM_DAY_LIMIT: ${{ vars.CLAIM_DAY_LIMIT }}
           CLAIM_IGNORE_REST: ${{ inputs.ignore_rest }}
           GH_TOKEN: ${{ github.token }}
+          CLAIM_BUSY_BUDGET_SEC: "1500"
         run: |
           set +e
           export NONCE="$(date +%s%3N)"
