@@ -66,4 +66,7 @@ patch("multi.mjs", [
   // đóng channel thất bại vì mất kết nối: nối lại rồi đóng lại
   ["rep = await guard(session.close());",
    "for (let k = 0; ; k++) { try { await waitConnected(api, 120000); rep = await guard(session.close()); break; } catch (e) { if (k >= 40 || classify(e && e.message ? e.message : e) !== \"connectivity\") throw e; console.log(\"close: no connection, trying again in 20s\"); await sleep(20000); } }"],
+  // bỏ RPC OnFinality (chặn "Too Many Requests"), và coi lỗi đó là lỗi kết nối để thử lại
+  ["wss://testnet.flop.network,wss://flop-testnet.api.onfinality.io/public-ws,wss://flop-testnet-rpc.publicnode.com", "wss://testnet.flop.network,wss://flop-testnet-rpc.publicnode.com,wss://flop-testnet-rpc.rubynodes.io,wss://flop-test.corenodehq.xyz,wss://flop.rpc.testnet.cumulo.me"],
+  ["429)\\b|fetch failed", "429)\\b|Too Many Requests|fetch failed"],
 ]);
