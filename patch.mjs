@@ -43,7 +43,7 @@ patch("multi.mjs", [
    "console.log(\"BOTH SESSIONS FAILED\");"],
   // miner bận: chờ 60 giây rồi thử lại NGAY TRONG lần chạy này (tối đa khoảng 10 lần), hết thì đóng channel để chốt các lượt đã verify
   ["if (kind === \"deadline\" && deadlineHits < 2) {",
-   "if (/gpu_busy|bare open/i.test(msg) && done > 0 && tries <= 10) { console.log(`turn ${i + 1}: miner busy, waiting 60s`); await sleep(60000); continue; }\n        if (kind === \"deadline\" && deadlineHits < 2) {"],
+   "if (/gpu_busy|bare open/i.test(msg) && done > 0 && tries <= 3) { console.log(`turn ${i + 1}: miner busy, waiting 60s`); await sleep(60000); continue; }\n        if (kind === \"deadline\" && deadlineHits < 2) {"],
   // SDK không nối lại được channel ở lần chạy mới: không resume nữa, channel cũ để hoàn tiền theo timeout
   ["const ckptAlive = (c) => !!c &&", "const ckptAlive = (c) => false && !!c &&"],
   // PREFER_MINERS: địa chỉ https của miner ruột, luôn thử trước (cách nhau bằng dấu cách hoặc dấu phẩy)
@@ -65,8 +65,12 @@ patch("multi.mjs", [
    "let r; try { r = await session.rt.channel(lv.channelId); } catch (e) { await sleep(10000); continue; }"],
   // đóng channel thất bại vì mất kết nối: nối lại rồi đóng lại
   ["rep = await guard(session.close());",
-   "for (let k = 0; ; k++) { try { await waitConnected(api, 120000); rep = await guard(session.close()); break; } catch (e) { if (k >= 40 || classify(e && e.message ? e.message : e) !== \"connectivity\") throw e; console.log(\"close: no connection, trying again in 20s\"); await sleep(20000); } }"],
+   "for (let k = 0; ; k++) { try { await waitConnected(api, 120000); rep = await guard(session.close()); break; } catch (e) { if (k >= 40 || (k >= 5 && classify(e && e.message ? e.message : e) !== \"connectivity\")) throw e; console.log(\"close failed, trying again in 20s\"); await sleep(20000); } }"],
   // bỏ RPC OnFinality (chặn "Too Many Requests"), và coi lỗi đó là lỗi kết nối để thử lại
   ["wss://testnet.flop.network,wss://flop-testnet.api.onfinality.io/public-ws,wss://flop-testnet-rpc.publicnode.com", "wss://testnet.flop.network,wss://flop-testnet-rpc.publicnode.com,wss://flop-testnet-rpc.rubynodes.io,wss://flop-test.corenodehq.xyz,wss://flop.rpc.testnet.cumulo.me"],
   ["429)\\b|fetch failed", "429)\\b|Too Many Requests|fetch failed"],
+  // không tạm dừng nữa: nối lại rồi đóng channel để chốt các lượt đã verify
+  ["const guard = (p) => Promise.race(", "const guard = (p) => live.settling ? p : Promise.race("],
+  ["if (live.gaveUp && done > 0 && done < TURNS) return pause(live.why || stopWhy);",
+   "if (live.gaveUp && done > 0) { console.log(\"no more turns: reconnecting, then settling the verified ones\"); live.settling = true; live.gaveUp = false; live.outageSince = null; await waitConnected(api, 600000); }"],
 ]);
