@@ -95,7 +95,7 @@ jobs:
                 skip=true; reason="the shared daily cap is used up until $nextfree"
               fi
             fi
-            if [ "$skip" = "false" ] && [ "$GITHUB_EVENT_NAME" = "schedule" ]; then
+            if [ "$skip" = "false" ]; then
               # the next grant needs a finalized spend of the last one: claim again only after a spend settled
               last_claim=$(gh issue list --state all --search 'in:title "Testnet claim sent"' --limit 1 --json createdAt --jq '.[0].createdAt // empty')
               if [ -n "$last_claim" ]; then
