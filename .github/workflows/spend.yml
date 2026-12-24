@@ -37,6 +37,15 @@ jobs:
         run: |
           skip=false
           if [ "$GITHUB_EVENT_NAME" = "schedule" ] || [ "$AUTO" = "true" ]; then
+            # tự đóng issue dừng sau 2 tiếng; đã dừng 3 lần trong 24 giờ thì để bạn tự xem
+            old=$(date -u -d '2 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+            day=$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+            recent=$(gh issue list --state all --limit 200 --json title,createdAt --jq "[.[] | select(.title==\"Testnet spend stopped\" and .createdAt > \"$day\")] | length")
+            if [ "${recent:-99}" -lt 3 ]; then
+              for i in $(gh issue list --state open --limit 200 --json number,title,createdAt --jq ".[] | select(.title==\"Testnet spend stopped\" and .createdAt < \"$old\") | .number"); do
+                gh issue close "$i" --comment "Auto-closed after 2 hours."
+              done
+            fi
             n=$(gh issue list --state open --limit 200 --json title --jq '[.[] | select(.title=="Testnet spend stopped")] | length')
             [ "$n" != "0" ] && skip=true
           fi
