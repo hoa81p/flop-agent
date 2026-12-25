@@ -109,4 +109,18 @@ async function connectApi() {
   // MIN_OFFER_FLOP: bỏ qua miner có escrow tối thiểu thấp hơn mức này
   ["if (!resuming && offer && offer.maxTurns > 0 && offer.maxTurns < TURNS) {",
    "if (!resuming && offer && num(env.MIN_OFFER_FLOP, 0) > 0 && offer.minEscrow < flopToPlanck(num(env.MIN_OFFER_FLOP, 0))) return skip(`its minimum escrow ${fmtFlop(offer.minEscrow)} FLOP is below MIN_OFFER_FLOP`);\n  if (!resuming && offer && offer.maxTurns > 0 && offer.maxTurns < TURNS) {"],
+  // trước khi mở: chỉ mở khi block đã xác nhận (finalized) theo kịp block mới nhất; chưa mất phí
+  ["if (/open/i.test(String(kind))) {",
+   "if (/open/i.test(String(kind))) {\n        for (let k = 0; ; k++) {\n          const best = (await api.rpc.chain.getHeader()).number.toNumber();\n          const fin = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber();\n          console.log(`finality gap: ${best - fin} block(s)`);\n          if (best - fin <= 6) break;\n          if (k >= 30) throw new Error(\"the finalized head is lagging; not opening now\");\n          await sleep(10000);\n        }"],
 ]);
+
+// SDK chỉ chờ xác nhận 120 giây: nới lên 600 giây (không tìm thấy thì bỏ qua, không dừng job)
+try {
+  const dir = "node_modules/@flop-labs/sdk";
+  console.log("SDK version: " + JSON.parse(readFileSync(dir + "/package.json", "utf8")).version);
+  const f = dir + "/dist/watch-transaction.js";
+  const src = readFileSync(f, "utf8");
+  const n = (src.match(/\b(120_000|120000|12e4)\b/g) || []).length;
+  if (n) writeFileSync(f, src.replace(/\b(120_000|120000|12e4)\b/g, "600000"));
+  console.log(n ? `SDK wait raised to 600s (${n} place(s))` : "SDK wait NOT changed: 120s value not found");
+} catch (e) { console.log("SDK wait NOT changed: " + e.message); }
