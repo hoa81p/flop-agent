@@ -140,6 +140,7 @@ jobs:
           MULTI_HUNT_SEC: ${{ vars.MULTI_HUNT_SEC }}
           MIN_WINDOW_SEC: ${{ vars.MIN_WINDOW_SEC || '1800' }}
           MIN_OFFER_FLOP: ${{ vars.MIN_OFFER_FLOP }}
+          TIP_FLOP: ${{ vars.TIP_FLOP }}
           PREFER_MINERS: ${{ vars.PREFER_MINERS || 'https://miner3.anguschen.org' }}
           TABLE_CHARS_MT: ${{ vars.TABLE_CHARS_MT }}
           INDEXER_URL: ${{ vars.INDEXER_URLS }}
