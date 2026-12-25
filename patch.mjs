@@ -114,7 +114,35 @@ async function connectApi() {
    "if (/open/i.test(String(kind))) {\n        for (let k = 0; ; k++) {\n          const best = (await api.rpc.chain.getHeader()).number.toNumber();\n          const fin = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber();\n          console.log(`finality gap: ${best - fin} block(s)`);\n          if (best - fin <= 6) break;\n          if (k >= 30) throw new Error(\"the finalized head is lagging; not opening now\");\n          await sleep(10000);\n        }"],
   // block đang đầy: kèm tip cho giao dịch computeChannel (mặc định 0.06 FLOP, đổi bằng biến TIP_FLOP, 0 = tắt)
   ["const api = await connectApi();",
-   "const api = await connectApi();\n  {\n    const tipF = env.TIP_FLOP ? Number(env.TIP_FLOP) : 0.06;\n    const proto = Object.getPrototypeOf(api.tx.system.remark(\"0x\"));\n    const orig = proto.signAsync;\n    if (tipF > 0 && tipF <= 0.5 && typeof orig === \"function\") {\n      proto.signAsync = function (acc, opts) {\n        if (this.method && this.method.section === \"computeChannel\") {\n          console.log(`tip ${tipF} FLOP added to computeChannel.${this.method.method}`);\n          opts = { ...(opts || {}), tip: flopToPlanck(tipF) };\n        }\n        return orig.call(this, acc, opts);\n      };\n      console.log(\"tip hook ready\");\n    } else console.log(\"tip hook NOT installed\");\n  }"],
+   "const api = await connectApi();\n  {\n    const tipF = env.TIP_FLOP ? Number(env.TIP_FLOP) : 0.06;\n    const proto = Object.getPrototypeOf(api.tx.system.remark(\"0x\"));\n    const orig = proto.signAsync;\n    if (tipF > 0 && tipF <= 0.5 && typeof orig === \"function\") {\n      proto.signAsync = async function (acc, opts) {\n        if (this.method && this.method.method === \"openChannelWithProfiledOffer\") await checkOfferNonce(api, this);\n        if (this.method && this.method.section === \"computeChannel\") {\n          console.log(`tip ${tipF} FLOP added to computeChannel.${this.method.method}`);\n          opts = { ...(opts || {}), tip: flopToPlanck(tipF) };\n        }\n        return orig.call(this, acc, opts);\n      };\n      console.log(\"tip hook ready\");\n    } else console.log(\"tip hook NOT installed\");\n  }"],
+  // kiểm tra offer đã bị dùng chưa NGAY TRƯỚC KHI KÝ (block mới nhất + hàng chờ); đã dùng thì dừng, chưa mất phí
+  ["async function main() {", String.raw`function deepFind(o, re) {
+  if (!o || typeof o !== "object") return undefined;
+  for (const [k, v] of Object.entries(o)) if (re.test(k) && v !== null && typeof v !== "object") return v;
+  for (const v of Object.values(o)) { const x = deepFind(v, re); if (x !== undefined) return x; }
+  return undefined;
+}
+const offerKey = (ext) => { const j = ext.method.toHuman ? ext.method.toHuman().args : null; const k = ext.method.toJSON ? ext.method.toJSON().args : null; return { miner: deepFind(k, /^miner$/i) ?? deepFind(j, /^miner$/i), nonce: deepFind(k, /^(offer_?)?nonce$/i), args: k }; };
+async function checkOfferNonce(api, ext) {
+  let key, used = false, pending = false;
+  try {
+    key = offerKey(ext);
+    if (key.miner === undefined || key.nonce === undefined) { console.log("offer check skipped: fields not found: " + jsonSafe(key.args).slice(0, 300)); return; }
+    const v = await api.query.computeChannel.usedOfferNonces(key.miner, key.nonce);
+    used = v.isSome !== undefined ? v.isSome : v.toJSON() === true;
+  } catch (e) { console.log("offer check skipped: " + short(e && e.message ? e.message : e, 160)); return; }
+  try {
+    for (const p of await api.rpc.author.pendingExtrinsics()) {
+      if (p.method.method !== "openChannelWithProfiledOffer") continue;
+      const o = offerKey(p);
+      if (String(o.miner) === String(key.miner) && String(o.nonce) === String(key.nonce)) pending = true;
+    }
+  } catch {}
+  console.log("offer check: nonce " + (used ? "ALREADY USED" : pending ? "ALREADY IN THE QUEUE" : "free"));
+  if (used || pending) throw new Error("offer nonce already taken; nothing sent");
+}
+async function main() {`],
+  ["!/finalized head is/i.test(stopWhy)", "!/finalized head is|nothing sent/i.test(stopWhy)"],
 ]);
 
 // SDK chỉ chờ xác nhận 120 giây: nới lên 600 giây (không tìm thấy thì bỏ qua, không dừng job)
