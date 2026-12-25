@@ -143,6 +143,11 @@ async function checkOfferNonce(api, ext) {
 }
 async function main() {`],
   ["!/finalized head is/i.test(stopWhy)", "!/finalized head is|nothing sent/i.test(stopWhy)"],
+  // miner khoá chữ ký (fenced) khi đã có lượt verify: không thử lại, đóng ngay lúc channel còn sống
+  ["if (kind === \"connectivity\") {",
+   "if (/fenced/i.test(msg) && done > 0) { stopWhy = \"miner fenced\"; console.log(`turn ${i + 1}: miner signer is fenced, closing now to settle ${done} turn(s)`); break; }\n        if (kind === \"connectivity\") {"],
+  // sau khi đóng mà chưa settled: chỉ theo dõi thêm tối đa 10 phút, không chờ hết window
+  ["settled = await waitSettled(api, lastChannel, live);", "settled = await Promise.race([waitSettled(api, lastChannel, live), sleep(600000).then(() => false)]);"],
 ]);
 
 // SDK chỉ chờ xác nhận 120 giây: nới lên 600 giây (không tìm thấy thì bỏ qua, không dừng job)
