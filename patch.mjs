@@ -112,6 +112,9 @@ async function connectApi() {
   // trước khi mở: chỉ mở khi block đã xác nhận (finalized) theo kịp block mới nhất; chưa mất phí
   ["if (/open/i.test(String(kind))) {",
    "if (/open/i.test(String(kind))) {\n        for (let k = 0; ; k++) {\n          const best = (await api.rpc.chain.getHeader()).number.toNumber();\n          const fin = (await api.rpc.chain.getHeader(await api.rpc.chain.getFinalizedHead())).number.toNumber();\n          console.log(`finality gap: ${best - fin} block(s)`);\n          if (best - fin <= 6) break;\n          if (k >= 30) throw new Error(\"the finalized head is lagging; not opening now\");\n          await sleep(10000);\n        }"],
+  // block đang đầy: kèm tip cho giao dịch computeChannel (mặc định 0.06 FLOP, đổi bằng biến TIP_FLOP, 0 = tắt)
+  ["const api = await connectApi();",
+   "const api = await connectApi();\n  {\n    const tipF = env.TIP_FLOP ? Number(env.TIP_FLOP) : 0.06;\n    const proto = Object.getPrototypeOf(api.tx.system.remark(\"0x\"));\n    const orig = proto.signAsync;\n    if (tipF > 0 && tipF <= 0.5 && typeof orig === \"function\") {\n      proto.signAsync = function (acc, opts) {\n        if (this.method && this.method.section === \"computeChannel\") {\n          console.log(`tip ${tipF} FLOP added to computeChannel.${this.method.method}`);\n          opts = { ...(opts || {}), tip: flopToPlanck(tipF) };\n        }\n        return orig.call(this, acc, opts);\n      };\n      console.log(\"tip hook ready\");\n    } else console.log(\"tip hook NOT installed\");\n  }"],
 ]);
 
 // SDK chỉ chờ xác nhận 120 giây: nới lên 600 giây (không tìm thấy thì bỏ qua, không dừng job)
