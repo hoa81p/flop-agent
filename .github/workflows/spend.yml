@@ -177,7 +177,7 @@ jobs:
           # refund what is worth refunding (escrow above gas); không refund khi còn channel chờ resume
           : > drain.txt
           if ! has_ckpt; then
-            DRAIN_ONLY=1 node spend.mjs 2>&1 | tee drain.txt
+            DRAIN_ONLY=1 REFUND_MAX_WAIT_SEC=120 node spend.mjs 2>&1 | tee drain.txt
           fi
           left=$(cat out.txt drain.txt | grep '^UNRESOLVED CHANNELS:' | grep -oE '0x[0-9a-fA-F]{64}' | sort -u | tr '\n' ' ')
           [ -n "$left" ] && echo "::warning::recover by hand: $left"
