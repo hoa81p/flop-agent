@@ -148,6 +148,13 @@ async function main() {`],
    "if (/fenced/i.test(msg) && done > 0) { stopWhy = \"miner fenced\"; console.log(`turn ${i + 1}: miner signer is fenced, closing now to settle ${done} turn(s)`); break; }\n        if (kind === \"connectivity\") {"],
   // sau khi đóng mà chưa settled: chỉ theo dõi thêm tối đa 10 phút, không chờ hết window
   ["settled = await waitSettled(api, lastChannel, live);", "settled = await Promise.race([waitSettled(api, lastChannel, live), sleep(600000).then(() => false)]);"],
+  // không in lại các channel đã đóng, chỉ in channel còn kẹt
+  ["noteChannel(cid);", "if (/closed|settled/i.test(String(c.state || \"\"))) continue;\n      noteChannel(cid);"],
+  // nhớ các channel kẹt từ trước, để không tính vào phiên này
+  ["report(\"journal on start\", r0);", "session.__old = new Set((r0.channels || []).map((c) => String(c.channel || c.channelId || c.id))); report(\"journal on start\", r0);"],
+  // chỉ tính là phiên tốn tiền khi có channel MỚI bị kẹt (chưa đóng)
+  ["status: opens > 0 && !/finalized head is|nothing sent/i.test(stopWhy) ? \"cost\" : \"skip\"",
+   "status: (closeFailed && lastChannel) || ((rep && rep.channels) || []).some((c) => !/closed|settled/i.test(String(c.state || \"\")) && !(session.__old && session.__old.has(String(c.channel || c.channelId || c.id)))) ? \"cost\" : \"skip\""],
 ]);
 
 // SDK chỉ chờ xác nhận 120 giây: nới lên 600 giây (không tìm thấy thì bỏ qua, không dừng job)
