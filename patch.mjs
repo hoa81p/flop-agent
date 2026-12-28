@@ -145,7 +145,7 @@ async function main() {`],
   ["!/finalized head is/i.test(stopWhy)", "!/finalized head is|nothing sent/i.test(stopWhy)"],
   // miner khoá chữ ký (fenced) khi đã có lượt verify: không thử lại, đóng ngay lúc channel còn sống
   ["if (kind === \"connectivity\") {",
-   "if (/fenced/i.test(msg) && done > 0) { stopWhy = \"miner fenced\"; console.log(`turn ${i + 1}: miner signer is fenced, closing now to settle ${done} turn(s)`); break; }\n        if (kind === \"connectivity\") {"],
+   "if (/fenced|gpu_busy/i.test(msg) && done > 0) { stopWhy = \"miner busy or fenced\"; console.log(`turn ${i + 1}: miner busy or fenced, closing now to settle ${done} turn(s)`); break; }\n        if (kind === \"connectivity\") {"],
   // sau khi đóng mà chưa settled: chỉ theo dõi thêm tối đa 10 phút, không chờ hết window
   ["settled = await waitSettled(api, lastChannel, live);", "settled = await Promise.race([waitSettled(api, lastChannel, live), sleep(600000).then(() => false)]);"],
   // không in lại các channel đã đóng, chỉ in channel còn kẹt
@@ -184,6 +184,8 @@ async function main() {`],
     }
   }
   const prefer = AUTO && !resumeOnly`],
+  // ngừng theo dõi channel sau 10 phút (trước đây vòng lặp vẫn chạy ngầm và in lỗi WebSocket)
+  ["const raw = await api.query.computeChannel.channels(channelId);", "live.watch0 = live.watch0 || Date.now(); if (Date.now() - live.watch0 > 600000) return false;\n      const raw = await api.query.computeChannel.channels(channelId);"],
 ]);
 
 // SDK chỉ chờ xác nhận 120 giây: nới lên 600 giây (không tìm thấy thì bỏ qua, không dừng job)
