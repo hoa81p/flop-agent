@@ -104,13 +104,21 @@ jobs:
           key: multi-ckpt-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: multi-ckpt-
 
+      - name: Restore journal of the second session
+        if: steps.gate.outputs.skip != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .flop-journal-b
+          key: flop-journal-b-${{ github.run_id }}
+          restore-keys: flop-journal-b-
+
       - name: Lock down journal
         if: steps.gate.outputs.skip != 'true'
         run: |
           umask 077
-          mkdir -p ~/.flop/payers .flop-journal
-          chmod -R go-rwx ~/.flop .flop-journal 2>/dev/null || true
-          find ~/.flop/payers .flop-journal -iname '*lock*' -type f -delete 2>/dev/null || true
+          mkdir -p ~/.flop/payers .flop-journal .flop-journal-b
+          chmod -R go-rwx ~/.flop .flop-journal .flop-journal-b 2>/dev/null || true
+          find ~/.flop/payers .flop-journal .flop-journal-b -iname '*lock*' -type f -delete 2>/dev/null || true
 
       - name: Spend one run
         if: steps.gate.outputs.skip != 'true'
@@ -137,10 +145,11 @@ jobs:
           MULTI_TURNS: ${{ vars.MULTI_TURNS || '4' }}
           MULTI_MAX_TOKENS: ${{ vars.MULTI_MAX_TOKENS }}
           MULTI_MAX_ESCROW_FLOP: ${{ vars.MULTI_MAX_ESCROW_FLOP }}
-          MULTI_HUNT_SEC: ${{ vars.MULTI_HUNT_SEC }}
+          MULTI_HUNT_SEC: ${{ vars.MULTI_HUNT_SEC || '900' }}
           MIN_WINDOW_SEC: ${{ vars.MIN_WINDOW_SEC || '1800' }}
           MIN_OFFER_FLOP: ${{ vars.MIN_OFFER_FLOP }}
           TIP_FLOP: ${{ vars.TIP_FLOP }}
+          PARALLEL: ${{ vars.PARALLEL }}
           PREFER_MINERS: ${{ vars.PREFER_MINERS || 'https://miner3.anguschen.org' }}
           TABLE_CHARS_MT: ${{ vars.TABLE_CHARS_MT }}
           INDEXER_URL: ${{ vars.INDEXER_URLS }}
@@ -239,6 +248,13 @@ jobs:
         with:
           path: .multi-checkpoint.json
           key: multi-ckpt-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save journal of the second session
+        if: always() && steps.gate.outputs.skip != 'true' && hashFiles('.flop-journal-b/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .flop-journal-b
+          key: flop-journal-b-${{ github.run_id }}
 
       - name: Save journal
         if: always() && steps.gate.outputs.skip != 'true'
