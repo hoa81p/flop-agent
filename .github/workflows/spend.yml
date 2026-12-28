@@ -146,10 +146,11 @@ jobs:
           MULTI_MAX_TOKENS: ${{ vars.MULTI_MAX_TOKENS }}
           MULTI_MAX_ESCROW_FLOP: ${{ vars.MULTI_MAX_ESCROW_FLOP }}
           MULTI_HUNT_SEC: ${{ vars.MULTI_HUNT_SEC || '900' }}
-          MIN_WINDOW_SEC: ${{ vars.MIN_WINDOW_SEC || '1800' }}
+          MIN_WINDOW_SEC: ${{ vars.MIN_WINDOW_SEC || '1200' }}
           MIN_OFFER_FLOP: ${{ vars.MIN_OFFER_FLOP }}
           TIP_FLOP: ${{ vars.TIP_FLOP }}
           PARALLEL: ${{ vars.PARALLEL }}
+          AUTO_TURNS: ${{ vars.AUTO_TURNS }}
           PREFER_MINERS: ${{ vars.PREFER_MINERS || 'https://miner3.anguschen.org' }}
           TABLE_CHARS_MT: ${{ vars.TABLE_CHARS_MT }}
           INDEXER_URL: ${{ vars.INDEXER_URLS }}
