@@ -34,7 +34,7 @@ patch("spend.mjs", [
   ["if (r === \"failed\" || r === \"pending\") {", "if (r === \"uneconomic\") continue;\n        if (r === \"failed\" || r === \"pending\") {"],
   // chế độ nhiều lượt: bỏ miner hay bị hoàn tiền / quá hạn (dưới 80% phiên được trả, hoặc hơn 2 lỗi trong 10 phiên gần nhất)
   ["const out = list.slice(0, 30).map(",
-   "const settles = list.filter((c) => Number(c.ratio || 0) >= 0.8 && (c.recent10Bad || 0) <= 2);\n    console.log(`settle filter: ${settles.length} of ${list.length} miner(s) kept`);\n    const out = (settles.length ? settles : list).slice(0, 30).map("],
+   "const settles = list.filter((c) => Number(c.ratio || 0) >= 0.8 && (c.recent10Bad || 0) <= 2);\n    console.log(`settle filter: ${settles.length} of ${list.length} miner(s) kept`);\n    const out = (settles.length ? settles : list).slice(0, 150).map("],
 ]);
 
 patch("multi.mjs", [
@@ -155,6 +155,35 @@ async function main() {`],
   // chỉ tính là phiên tốn tiền khi có channel MỚI bị kẹt (chưa đóng)
   ["status: opens > 0 && !/finalized head is|nothing sent/i.test(stopWhy) ? \"cost\" : \"skip\"",
    "status: (closeFailed && lastChannel) || ((rep && rep.channels) || []).some((c) => !/closed|settled/i.test(String(c.state || \"\")) && !(session.__old && session.__old.has(String(c.channel || c.channelId || c.id)))) ? \"cost\" : \"skip\""],
+  // PARALLEL=1: khi phiên đầu bắt đầu chờ chốt, mở thêm MỘT phiên thứ hai (miner khác, sổ ghi riêng)
+  ["import { homedir } from \"node:os\";", "import { homedir } from \"node:os\";\nimport { spawn } from \"node:child_process\";\nlet childDone = null;"],
+  ["mkdirSync(\".flop-journal\", { recursive: true, mode: 0o700 });", "mkdirSync(env.JOURNAL_DIR || \".flop-journal\", { recursive: true, mode: 0o700 });"],
+  ["new cc.FileSpendJournal(\".flop-journal\",", "new cc.FileSpendJournal(env.JOURNAL_DIR || \".flop-journal\","],
+  ["async function attempt(ctx, t) {", "async function attempt(ctx, t) {\n  if (env.SKIP_HOST && hostOf(t.endpoint) === env.SKIP_HOST) return { status: \"skip\", transient: false };"],
+  ["let ck = loadCkpt();", "let ck = env.CHILD ? null : loadCkpt();"],
+  ["if (done > 0 && !live.gaveUp) await waitAllowance(session, sumGn, live);",
+   "if (env.PARALLEL === \"1\" && !env.CHILD && !childDone && done > 0 && !live.gaveUp) {\n    console.log(\"PARALLEL: starting a second session while this one waits\");\n    const p = spawn(process.execPath, [\"multi.mjs\"], { stdio: \"inherit\", env: { ...env, CHILD: \"1\", JOURNAL_DIR: \".flop-journal-b\", SKIP_HOST: host } });\n    childDone = new Promise((r) => { p.on(\"exit\", r); p.on(\"error\", r); });\n  }\n  if (done > 0 && !live.gaveUp) await waitAllowance(session, sumGn, live);"],
+  ["main().then(() => process.exit(0))", "main().then(async () => { await childDone; process.exit(0); })"],
+  // thêm miner từ các danh sách cộng đồng (chỉ lấy địa chỉ; miner vẫn được kiểm tra bằng chính bằng chứng của nó)
+  ["const prefer = AUTO && !resumeOnly", String.raw`if (AUTO && !resumeOnly) {
+    const feeds = String(env.MINER_FEEDS || "https://flop-miner-doctor.vercel.app/api/v1/pick?limit=100 https://feed.chaindeai.org/api/pick?model=qwen/qwen3-14b").split(/\s+/).filter(Boolean);
+    const seen = new Set(targets.map((t) => hostOf(t.endpoint)));
+    for (const url of feeds) {
+      let added = 0;
+      try {
+        const j = await (await fetch(url, { signal: AbortSignal.timeout(20000) })).json();
+        const walk = (o) => {
+          if (!o || typeof o !== "object") return;
+          const e = o.endpoint, m = String(o.model || (o.offer && o.offer.model) || "qwen/qwen3-14b");
+          if (typeof e === "string" && e.startsWith("https://") && /14b/i.test(m) && !seen.has(hostOf(e))) { seen.add(hostOf(e)); targets.push({ endpoint: e.replace(/\/+$/, ""), model: m.toLowerCase(), miner: "" }); added++; }
+          for (const v of Object.values(o)) walk(v);
+        };
+        walk(j);
+        console.log("feed " + hostOf(url) + ": " + added + " new miner(s)");
+      } catch (e) { console.log("feed " + hostOf(url) + " failed: " + short(e && e.message ? e.message : e, 100)); }
+    }
+  }
+  const prefer = AUTO && !resumeOnly`],
 ]);
 
 // SDK chỉ chờ xác nhận 120 giây: nới lên 600 giây (không tìm thấy thì bỏ qua, không dừng job)
@@ -167,3 +196,10 @@ try {
   if (n) writeFileSync(f, src.replace(/\b(120_000|120000|12e4)\b/g, "600000"));
   console.log(n ? `SDK wait raised to 600s (${n} place(s))` : "SDK wait NOT changed: 120s value not found");
 } catch (e) { console.log("SDK wait NOT changed: " + e.message); }
+// phiên 2 cùng ví, sổ và checkpoint riêng
+patch("multi.mjs", [
+  ['const CKPT_FILE = ".multi-checkpoint.json";',
+   'const CKPT_FILE = env.CHILD ? ".multi-checkpoint-b.json" : ".multi-checkpoint.json";'],
+  ['SKIP_HOST: host } });',
+   'SKIP_HOST: host, HOME: process.cwd() + "/.flop-journal-b/home", MULTI_HUNT_SEC: "1800" } });'],
+]);
