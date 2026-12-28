@@ -140,6 +140,13 @@ async function checkOfferNonce(api, ext) {
   } catch {}
   console.log("offer check: nonce " + (used ? "ALREADY USED" : pending ? "ALREADY IN THE QUEUE" : "free"));
   if (used || pending) throw new Error("offer nonce already taken; nothing sent");
+  const expiry = Number(String(deepFind(key.args, /^expiry$/i) ?? "").replace(/,/g, ""));
+  if (expiry > 0) {
+    const left = expiry - (await api.rpc.chain.getHeader()).number.toNumber();
+    const need = Number(process.env.MIN_OFFER_BLOCKS || 60);
+    console.log("offer expires in " + left + " blocks (need " + need + ")");
+    if (left < need) throw new Error("offer expires too soon; nothing sent");
+  }
 }
 async function main() {`],
   ["!/finalized head is/i.test(stopWhy)", "!/finalized head is|nothing sent/i.test(stopWhy)"],
@@ -154,7 +161,7 @@ async function main() {`],
   ["report(\"journal on start\", r0);", "session.__old = new Set((r0.channels || []).map((c) => String(c.channel || c.channelId || c.id))); report(\"journal on start\", r0);"],
   // chỉ tính là phiên tốn tiền khi có channel MỚI bị kẹt (chưa đóng)
   ["status: opens > 0 && !/finalized head is|nothing sent/i.test(stopWhy) ? \"cost\" : \"skip\"",
-   "status: (closeFailed && lastChannel) || ((rep && rep.channels) || []).some((c) => !/closed|settled/i.test(String(c.state || \"\")) && !(session.__old && session.__old.has(String(c.channel || c.channelId || c.id)))) ? \"cost\" : \"skip\""],
+   "status: /computeChannel\\./.test(stopWhy) || (closeFailed && lastChannel) || ((rep && rep.channels) || []).some((c) => !/closed|settled/i.test(String(c.state || \"\")) && !(session.__old && session.__old.has(String(c.channel || c.channelId || c.id)))) ? \"cost\" : \"skip\""],
   // PARALLEL=1: khi phiên đầu bắt đầu chờ chốt, mở thêm MỘT phiên thứ hai (miner khác, sổ ghi riêng)
   ["import { homedir } from \"node:os\";", "import { homedir } from \"node:os\";\nimport { spawn } from \"node:child_process\";\nlet childDone = null;"],
   ["mkdirSync(\".flop-journal\", { recursive: true, mode: 0o700 });", "mkdirSync(env.JOURNAL_DIR || \".flop-journal\", { recursive: true, mode: 0o700 });"],
