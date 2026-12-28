@@ -186,6 +186,13 @@ async function main() {`],
   const prefer = AUTO && !resumeOnly`],
   // ngừng theo dõi channel sau 10 phút (trước đây vòng lặp vẫn chạy ngầm và in lỗi WebSocket)
   ["const raw = await api.query.computeChannel.channels(channelId);", "live.watch0 = live.watch0 || Date.now(); if (Date.now() - live.watch0 > 600000) return false;\n      const raw = await api.query.computeChannel.channels(channelId);"],
+  // số lượt tự chỉnh theo window của miner (AUTO_TURNS=0 để dùng MULTI_TURNS như cũ)
+  ["const TURNS = Math.min(40,", "let TURNS = Math.min(40,"],
+  ["if (!resuming && offer && offer.maxTurns > 0 && offer.maxTurns < TURNS) {",
+   "if (!resuming && offer && env.AUTO_TURNS !== \"0\") {\n    const w = offer.maxDuration > 0 ? Math.min(offer.maxDuration, WINDOW_SEC) : WINDOW_SEC;\n    TURNS = w >= 5600 ? 16 : w >= 4800 ? 14 : w >= 3600 ? 12 : w >= 2400 ? 10 : w >= 1800 ? 8 : 6;\n    if (offer.maxTurns > 0) TURNS = Math.min(TURNS, offer.maxTurns);\n    console.log(`window ${w}s: ${TURNS} turns`);\n  }\n  if (!resuming && offer && offer.maxTurns > 0 && offer.maxTurns < TURNS) {"],
+  // chốt an toàn: ngừng gửi khi thêm một lượt nữa sẽ vượt mức channel chốt kịp trong 80% window
+  ["saveCkpt({ stamp, host,",
+   "let full = false;\n    try {\n      const ch = (await session.rt.channel(lastChannel)).channel;\n      const cap = ch.snapshotCap < ch.currentCap ? ch.snapshotCap : ch.currentCap;\n      full = done < TURNS && cap > 0n && gn > 0n && (sumGn + gn + cap - 1n) / cap > (ch.maxDuration * 80n) / 100n;\n    } catch {}\n    if (full) { stopWhy = \"finish: window full\"; console.log(`stopping at ${done} turns: one more could not be settled inside the window`); break; }\n    saveCkpt({ stamp, host,"],
 ]);
 
 // SDK chỉ chờ xác nhận 120 giây: nới lên 600 giây (không tìm thấy thì bỏ qua, không dừng job)
