@@ -11,23 +11,28 @@ const RPC = "https://testnet.flop.network/";
 const SEND = process.env.SEND === "true";
 const HEADERS = { "user-agent": "flop-testnet-agent/1.0", accept: "application/json" };
 
-// ---- Claim memory: what was claimed in the last 24 hours, and when the faucet allows the next claim ----
+// ---- Claim memory: claims of the last 24 hours, the unfinished claim, and when the faucet allows the next one ----
 const MEMORY_FILE = ".claim-memory.json";
-const DAY_LIMIT = Number(process.env.CLAIM_DAY_LIMIT || 1000); // FLOP per rolling 24 hours; at this total the agent rests
+const DAY_LIMIT = Number(process.env.CLAIM_DAY_LIMIT || 1000); // FLOP per rolling 24 hours
 const DAY_MS = 24 * 3600 * 1000;
+// How long an unfinished claim keeps its nonce (community reports show payment after more than 24 hours).
+const PENDING_MS = Number(process.env.CLAIM_PENDING_HOURS || 72) * 3600 * 1000;
 
 function loadMemory(now = Date.now()) {
   try {
     const m = JSON.parse(readFileSync(MEMORY_FILE, "utf8"));
     const claims = Array.isArray(m.claims) ? m.claims.filter((c) => now - Number(c.t) < DAY_MS && Number(c.flop) > 0) : [];
-    const pending = m.pending && m.pending.nonce && now - Number(m.pending.t) < 12 * 3600 * 1000 ? { nonce: String(m.pending.nonce), t: Number(m.pending.t) } : undefined;
+    const p = m.pending;
+    const pending = p && p.nonce && now - Number(p.t) < PENDING_MS
+      ? { nonce: String(p.nonce), t: Number(p.t), receipt: p.receipt ? String(p.receipt) : undefined }
+      : undefined;
     return { resumeAt: Number(m.resumeAt) || 0, reason: String(m.reason || ""), claims, pending };
   } catch {
     return { resumeAt: 0, reason: "", claims: [] };
   }
 }
 function saveMemory(m) {
-  try { writeFileSync(MEMORY_FILE, JSON.stringify(m)); } catch {}
+  try { writeFileSync(MEMORY_FILE, JSON.stringify(m)); } catch (e) { console.log("WARNING: claim memory not saved:", String(e.message)); }
 }
 
 // The amount of a successful claim, read from whichever field of the answer holds it (the format is not published).
@@ -48,12 +53,11 @@ function grantedFlop(o, depth = 0) {
   return null;
 }
 
-// After a successful claim: add it to the 24-hour list and rest when the total reaches the daily limit.
+// After a successful claim: the claim is finished (pending is cleared), add it to the 24-hour list.
 function recordSuccess(memory, answer, now = Date.now()) {
+  const done = { ...memory, pending: undefined, resumeAt: 0, reason: "" };
   const g = grantedFlop(answer);
-  if (!g) {
-    return { memory: { ...memory, resumeAt: 0 }, note: "the answer has no amount field, so the daily total is not counted; the faucet's own limit still applies" };
-  }
+  if (!g) return { memory: done, note: "the answer has no amount field, so the daily total is not counted" };
   const claims = [...memory.claims, { t: now, flop: g.flop }];
   const total = claims.reduce((a, c) => a + c.flop, 0);
   let resumeAt = 0;
@@ -67,19 +71,18 @@ function recordSuccess(memory, answer, now = Date.now()) {
     }
     reason = `claimed ${total.toFixed(2)} FLOP in 24 hours, daily limit ${DAY_LIMIT} FLOP`;
   }
-  return { memory: { resumeAt, reason, claims }, note: `claimed ${g.flop} FLOP (field ${g.field}); ${total.toFixed(2)} FLOP in the last 24 hours of ${DAY_LIMIT}` };
+  return { memory: { ...done, resumeAt, reason, claims }, note: `claimed ${g.flop} FLOP (field ${g.field}); ${total.toFixed(2)} FLOP in the last 24 hours of ${DAY_LIMIT}` };
 }
 
-// After a refusal: remember the wait the faucet names when it is long (a daily cap), so no further request is sent before then.
+// After a refusal: remember a long wait the faucet names.
 function recordRefusal(memory, answer, now = Date.now()) {
   const a = answer || {};
   const d = a.details || {};
   let until = 0;
   const reason = String(a.reason || a.error || "");
-  const t1 = Date.parse(d.nextEligibleAt || "");
-  const t2 = Date.parse(d.nextFreeAt || "");
-  if (!Number.isNaN(t1)) until = Math.max(until, t1);
-  if (!Number.isNaN(t2)) until = Math.max(until, t2);
+  for (const t of [Date.parse(d.nextEligibleAt || ""), Date.parse(d.nextFreeAt || "")]) {
+    if (!Number.isNaN(t)) until = Math.max(until, t);
+  }
   const ra = Number(a.retryAfterSeconds);
   if (ra > 0) until = Math.max(until, now + ra * 1000);
   const long = /daily_cap/i.test(reason) || (until - now) >= 10 * 60 * 1000;
@@ -87,8 +90,12 @@ function recordRefusal(memory, answer, now = Date.now()) {
   return memory;
 }
 
-// "Claim capacity full" (HTTP 503, faucet_busy, retry_later): the attempt was not forwarded, so the same request is sent again
-// after the wait the faucet names, as its guide says. Only this POST is repeated, not the checks before it.
+// Only these answers end a claim without payment. A bare 502/503 page from the gateway says nothing about the claim.
+const isFinalFailure = (r) =>
+  !!r.json && /transfer_failed|nonce_reused|agent_spend_missing|claim_invalid/i.test(
+    [r.json.reason, r.json.code, r.json.status, r.json.error].map((x) => String(x || "")).join(" "));
+const isPaid = (r) => r.status >= 200 && r.status < 300 && r.status !== 202;
+
 const isBusy = (r) =>
   (r.status === 503 || r.status === 429) && r.json &&
   (r.json.reason === "faucet_busy" || r.json.action === "retry_later") && !/daily_cap/i.test(String(r.json.reason || ""));
@@ -108,19 +115,19 @@ async function sendWithBusyRetry(post, budgetMs, sleepFn, log, rnd = Math.random
   return r;
 }
 
-// The asynchronous lane: a 202 answer reserves the grant and names a receipt. Ask the status endpoint until the transfer is final
-// (200 included or finalized, 502 transfer_failed). Returns { done: true, r } or { done: false, r } when the budget ends first.
+// Ask the status endpoint until the answer is final or the time is up. A gateway 502 is NOT final.
 async function pollReceipt(fetchStatus, budgetMs, sleepFn, log) {
   const end = Date.now() + budgetMs;
   let n = 0;
   for (;;) {
-    const r = await fetchStatus();
+    let r;
+    try { r = await fetchStatus(); } catch (e) { r = { status: 0, json: null, text: String(e.message) }; }
     n++;
-    if (r.status === 200 || r.status === 502) return { done: true, r };
-    if (r.status >= 400 && r.status < 500 && r.status !== 429) return { done: true, r }; // the receipt is not accepted: nothing to wait for
+    if (isPaid(r) || isFinalFailure(r)) return { done: true, r };
+    if (r.status >= 400 && r.status < 500 && r.status !== 429) return { done: false, rejected: true, r };
     if (Date.now() >= end) return { done: false, r };
-    const w = Math.min(Math.max(Number(r.retryAfter) || Number(r.json && r.json.retryAfterSeconds) || 5, 2), 30);
-    log(`WAITING: the transfer is not final yet (HTTP ${r.status}); asking again in ${w}s (check ${n})`);
+    const w = Math.min(Math.max(Number(r.retryAfter) || Number(r.json && r.json.retryAfterSeconds) || 10, 5), 60);
+    log(`WAITING: the transfer is not final yet (status check ${n}: ${r.status}); asking again in ${w}s`);
     await sleepFn(w * 1000);
   }
 }
@@ -136,16 +143,18 @@ async function getJson(url, body, extra = {}) {
   const opts = body
     ? { method: "POST", headers: { ...HEADERS, "content-type": "application/json", ...extra }, body: JSON.stringify(body) }
     : { headers: { ...HEADERS, ...extra } };
-  const res = await fetch(url, opts);
-  const text = await res.text();
+  let res, text;
+  try {
+    res = await fetch(url, { ...opts, signal: AbortSignal.timeout(60000) });
+    text = await res.text();
+  } catch (e) {
+    throw new Error(`fetch failed: ${String(e && e.message ? e.message : e)}`);
+  }
   let json = null;
   try { json = JSON.parse(text); } catch {}
   return { status: res.status, json, text, retryAfter: res.headers.get("retry-after") };
 }
 
-// Reads a JSON answer for the checks. A rate limit (HTTP 429), a server error or an answer that is not JSON
-// is a temporary problem, not proof of a wrong network: wait (as the answer asks) and try again, up to 3 times.
-// With soft = true a persistent temporary problem returns null instead of stopping.
 async function checkJson(url, body, label, soft = false, tries = 3) {
   let last = null;
   for (let i = 0; i < tries; i++) {
@@ -168,8 +177,30 @@ async function checkJson(url, body, label, soft = false, tries = 3) {
   stop(`${label} is temporarily unavailable (HTTP ${last.status}); this is not a network mismatch, the next run will try again`);
 }
 
+// Print the final answer, update the memory, set the exit code.
+function finish(r) {
+  const shown = r.json ? JSON.stringify(r.json, (k, v) => (k === "receipt" ? "<hidden>" : v), 2) : r.text.slice(0, 500);
+  console.log("HTTP", r.status);
+  console.log(shown);
+  if (isPaid(r)) {
+    const out = recordSuccess(loadMemory(), r.json);
+    saveMemory(out.memory);
+    console.log("CLAIM MEMORY:", out.note);
+    return;
+  }
+  const m = recordRefusal(loadMemory(), r.json);
+  if (isFinalFailure(r)) m.pending = undefined;
+  saveMemory(m);
+  if (m.resumeAt > Date.now()) console.log(`CLAIM MEMORY: resting until ${new Date(m.resumeAt).toISOString()} (${m.reason})`);
+  process.exitCode = 1;
+}
+
+const notFinal = () => {
+  console.log("CLAIM PENDING: not final yet. The next run repeats the same claim (same nonce).");
+  process.exitCode = 1;
+};
+
 async function main() {
-  // Resting: the daily limit was reached, or the faucet named a long wait. No request is sent until then.
   const memory0 = loadMemory();
   if (SEND && memory0.resumeAt > Date.now() && process.env.CLAIM_IGNORE_REST !== "true") {
     console.log(`CLAIM RESTING until ${new Date(memory0.resumeAt).toISOString()} (${memory0.reason}); no request was sent`);
@@ -181,13 +212,23 @@ async function main() {
   await cryptoWaitReady();
   if (!mnemonicValidate(phrase)) stop("the secret is not a valid seed phrase");
 
-  // Official steps 1 and 2: check network and that grants are served.
+  const sleepMs = sleep;
+  const log = (m) => console.log(m);
+  const pollMs = Number(process.env.CLAIM_POLL_SEC || 240) * 1000;
+  const statusOf = (receipt) => () => getJson(`${FAUCET}/v1/testnet/agent-claims/status`, null, { authorization: `Bearer ${receipt}` });
+
+  // An accepted claim is checked by its receipt first: this does not need a place in the busy claim queue.
+  if (SEND && memory0.pending && memory0.pending.receipt) {
+    const p = await pollReceipt(statusOf(memory0.pending.receipt), 0, sleepMs, log);
+    if (p.done) return finish(p.r);
+    if (p.r.status === 202) return notFinal();
+    console.log(`NOTE: the receipt check answered ${p.r.status}; the same claim is sent again`);
+  }
+
   const chain = (await checkJson(`${FAUCET}/chain`, null, "faucet /chain")).json;
   if (chain.network !== "testnet" || chain.genesisHash !== GENESIS) {
     stop(`faucet /chain is not Testnet (network=${String(chain.network)}, genesis=${String(chain.genesisHash)})`);
   }
-  // The public RPC is often overloaded ("Too many connections"). The faucet's own /chain and /limits already
-  // report the genesis, so when the RPC cannot answer the check is skipped; a real mismatch still stops the claim.
   const rpcAnswer = await checkJson(RPC, { jsonrpc: "2.0", id: 1, method: "chain_getBlockHash", params: [0] }, "RPC chain_getBlockHash", true, 1);
   if (rpcAnswer) {
     const rpc = rpcAnswer.json;
@@ -195,36 +236,28 @@ async function main() {
     if (rpc.result !== GENESIS) stop(`RPC block 0 does not match the Testnet genesis (got ${String(rpc.result)})`);
     console.log("RPC genesis check passed");
   } else {
-    console.log("RPC genesis check skipped (the RPC is rate limited); relying on the genesis the faucet reports");
+    console.log("RPC genesis check skipped; relying on the genesis the faucet reports");
   }
   const limits = (await checkJson(`${FAUCET}/limits`, null, "faucet /limits")).json;
-  // "low_balance" is not a closed door: the faucet reports it while its wallet sits near the minimum, yet it keeps paying grants.
-  // So it is tried once; the answer of the faucet decides. Any other status than open stops at once.
-  // Set CLAIM_REQUIRE_OPEN=true to wait for "open" like before.
   const fstat = limits.faucet && limits.faucet.status;
   const strict = process.env.CLAIM_REQUIRE_OPEN === "true";
   const lowButTry = fstat === "low_balance" && !strict;
   if (limits.network === "testnet" && fstat && fstat !== "open") {
-    if (lowButTry) {
-      console.log(`NOTE: the faucet status is low_balance (balance ${String(limits.faucet.balanceFlop)} FLOP, minimum ${String(limits.faucet.minBalanceFlop)} FLOP), but it paid ${String(limits.faucet.dailyCap && limits.faucet.dailyCap.usedFlop)} FLOP in the last 24 hours; the claim is tried once`);
-    } else {
-      stop(`the faucet is not serving grants right now (status ${fstat}, balance ${String(limits.faucet.balanceFlop)} FLOP, minimum ${String(limits.faucet.minBalanceFlop)} FLOP); this is not a network problem, the next run will try again`);
-    }
+    if (lowButTry) console.log("NOTE: the faucet status is low_balance; the claim is tried once");
+    else stop(`the faucet is not serving grants right now (status ${fstat}); the next run will try again`);
   }
   const ok = limits.network === "testnet" && (fstat === "open" || lowButTry)
     && limits.faucet?.agent?.claimPath === "/v1/testnet/agent-claims";
   if (!ok) stop("faucet /limits is not ready");
   const claimGenesis = limits.claimService && limits.claimService.genesisHash;
-  if (claimGenesis && claimGenesis !== GENESIS) stop(`faucet /limits reports another genesis (${String(claimGenesis)}); this is not the Testnet this script expects`);
+  if (claimGenesis && claimGenesis !== GENESIS) stop(`faucet /limits reports another genesis (${String(claimGenesis)})`);
 
-  // Wallet address (SS58 prefix 42) from the seed. The seed is never printed.
   const pair = new Keyring({ type: "sr25519", ss58Format: 42 }).addFromMnemonic(phrase);
   const address = pair.address;
   const nonce = String(Date.now());
-  // A claim the faucet accepted earlier but whose end was not seen is repeated with the SAME nonce (it never pays twice).
   const nonceUsed = memory0.pending ? memory0.pending.nonce : nonce;
-  if (memory0.pending) console.log(`NOTE: repeating the earlier accepted claim (same nonce ${nonceUsed}); it never pays twice`);
-  const useAsync = chain && chain.asyncClaims === true && process.env.CLAIM_ASYNC !== "false";
+  if (memory0.pending) console.log(`NOTE: repeating the unfinished claim (same nonce ${nonceUsed})`);
+  const useAsync = chain.asyncClaims === true && process.env.CLAIM_ASYNC !== "false";
   const message = `flop-faucet-agent/v1|${GENESIS}|${address}|${nonceUsed}`;
   console.log("Wallet address:", address);
   console.log("Message to sign:", message);
@@ -234,50 +267,25 @@ async function main() {
     return;
   }
 
-  // Official steps 3 and 4: sign with the wallet's own key, then POST.
   const signature = u8aToHex(pair.sign(stringToU8a(message)));
-  const sleepMs = (ms) => new Promise((res) => setTimeout(res, ms));
-  let r = await sendWithBusyRetry(
+  // Remember the nonce BEFORE sending, so a timeout, a 502 or a cancelled run does not lose it.
+  const t = memory0.pending ? memory0.pending.t : Date.now();
+  const keep = (receipt) => saveMemory({ ...loadMemory(), pending: { nonce: nonceUsed, t, receipt } });
+  keep(memory0.pending?.receipt);
+
+  const r = await sendWithBusyRetry(
     () => getJson(`${FAUCET}/v1/testnet/agent-claims`, { address, nonce: nonceUsed, signature, ...(useAsync ? { async: true } : {}) }),
     Number(process.env.CLAIM_BUSY_BUDGET_SEC || 420) * 1000,
     sleepMs,
-    (m) => console.log(m),
+    log,
   );
-  if (useAsync && r.status === 202 && r.json && r.json.receipt) {
-    const receipt = String(r.json.receipt);
-    const mem1 = loadMemory();
-    mem1.pending = { nonce: nonceUsed, t: Date.now() };
-    saveMemory(mem1);
-    console.log("CLAIM ACCEPTED: the faucet reserved the grant (receipt hidden); waiting for the transfer");
-    const p = await pollReceipt(
-      () => getJson(`${FAUCET}/v1/testnet/agent-claims/status`, null, { authorization: `Bearer ${receipt}` }),
-      Number(process.env.CLAIM_POLL_SEC || 240) * 1000,
-      sleepMs,
-      (m) => console.log(m),
-    );
-    if (!p.done) {
-      console.log("CLAIM PENDING: the transfer was not final in time. The same request is repeated by the next run (same nonce), never a new one.");
-      process.exit(1);
-    }
-    r = p.r;
-  }
-  const shown = r.json ? JSON.stringify(r.json, (k, v) => (k === "receipt" ? "<hidden>" : v), 2) : r.text.slice(0, 500);
-  console.log("HTTP", r.status);
-  console.log(shown);
-  if (r.status >= 200 && r.status < 300) {
-    const out = recordSuccess(loadMemory(), r.json);
-    saveMemory(out.memory);
-    console.log("CLAIM MEMORY:", out.note);
-    if (out.memory.resumeAt > Date.now()) console.log(`CLAIM RESTING until ${new Date(out.memory.resumeAt).toISOString()} (${out.memory.reason})`);
-  } else {
-    const m = recordRefusal(loadMemory(), r.json);
-    if (r.status === 502) { m.pending = undefined; saveMemory(m); }
-    if (m.resumeAt > Date.now()) {
-      saveMemory(m);
-      console.log(`CLAIM MEMORY: resting until ${new Date(m.resumeAt).toISOString()} (${m.reason})`);
-    }
-    process.exit(1);
-  }
+  if (r.status !== 202) return finish(r);
+  const receipt = r.json && r.json.receipt ? String(r.json.receipt) : undefined;
+  if (!receipt) return notFinal();
+  keep(receipt);
+  console.log("CLAIM ACCEPTED: the faucet reserved the grant (receipt hidden); waiting for the transfer");
+  const p = await pollReceipt(statusOf(receipt), pollMs, sleepMs, log);
+  return p.done ? finish(p.r) : notFinal();
 }
 
 main().catch((e) => stop(String(e && e.message ? e.message : e)));
