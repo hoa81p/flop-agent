@@ -12,7 +12,8 @@ function patch(file, edits) {
 
 const GAS_CHECK = `{
         // chỉ recover khi escrow lớn hơn phí gas; kiểm tra TRƯỚC khi chờ chain
-        const gas = (await a.tx.computeChannel[call](id).paymentInfo(pair)).partialFee.toBigInt();
+        const tip = BigInt(Math.round(Number(process.env.TIP_FLOP || 0.06) * 1e6)) * 10n ** 12n;
+        const gas = (await a.tx.computeChannel[call](id).paymentInfo(pair)).partialFee.toBigInt() + tip; // phí + tip
         const j = ch.unwrap().toJSON();
         const keys = Object.keys(j || {});
         const key = keys.find((k) => /^escrow/i.test(k)) || keys.find((k) => /escrow|locked|deposit/i.test(k));
@@ -29,6 +30,9 @@ const GAS_CHECK = `{
       `;
 
 patch("spend.mjs", [
+  // kèm tip cho lệnh hoàn tiền (biến TIP_FLOP, mặc định 0.06)
+  ["tx.signAndSend(pair, ({ status, dispatchError }) => {",
+   "tx.signAndSend(pair, { tip: BigInt(Math.round(Number(process.env.TIP_FLOP || 0.06) * 1e6)) * 10n ** 12n }, ({ status, dispatchError }) => {"],
   ["if (deadline && bestNum <= deadline + 2) {", GAS_CHECK + "if (deadline && bestNum <= deadline + 2) {"],
   ["dropPending(p.cid);\n    if (r === \"failed\")", "dropPending(p.cid);\n    if (r === \"uneconomic\") continue;\n    if (r === \"failed\")"],
   ["if (r === \"failed\" || r === \"pending\") {", "if (r === \"uneconomic\") continue;\n        if (r === \"failed\" || r === \"pending\") {"],
