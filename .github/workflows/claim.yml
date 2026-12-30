@@ -3,7 +3,7 @@ name: FLOP Testnet agent claim
 on:
   schedule:
     # A check costs about one billed minute when it skips (GitHub rounds a job up to a full minute); use "*/20" on a public repo
-    - cron: "7 * * * *"
+    - cron: "7,37 * * * *"
   workflow_dispatch:
     inputs:
       send:
@@ -125,6 +125,8 @@ jobs:
         run: |
           sed -i 's/const nonce = String(Date.now());/const nonce = process.env.NONCE || String(Date.now());/' claim.mjs
           grep -c 'process.env.NONCE' claim.mjs
+          # thử lại cách nhau ít nhất 2 phút (faucet báo lâu hơn thì chờ theo, tối đa 5 phút)
+          sed -i 's/|| 20, 5), 120)/|| 120, 120), 300)/' claim.mjs
 
       - name: Run claim
         if: steps.gate.outputs.skip != 'true'
