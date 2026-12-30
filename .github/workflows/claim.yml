@@ -3,7 +3,7 @@ name: FLOP Testnet agent claim
 on:
   schedule:
     # A check costs about one billed minute when it skips (GitHub rounds a job up to a full minute); use "*/20" on a public repo
-    - cron: "7,37 * * * *"
+    - cron: "7 * * * *"
   workflow_dispatch:
     inputs:
       send:
@@ -37,7 +37,7 @@ concurrency:
 jobs:
   claim:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
@@ -130,17 +130,18 @@ jobs:
 
       - name: Run claim
         if: steps.gate.outputs.skip != 'true'
-        timeout-minutes: 35
+        timeout-minutes: 345
         env:
           AGENT_WALLET_SEED: ${{ secrets.AGENT_WALLET_SEED }}
           AUTO: ${{ inputs.auto }}
           SEND: ${{ (github.event_name == 'schedule' || inputs.auto == 'true') && 'true' || inputs.send }}
-          WAIT_MIN: ${{ inputs.wait_minutes || '0' }}
+          WAIT_MIN: "335"
           MAX_CHAIN_PER_DAY: ${{ vars.MAX_CHAIN_PER_DAY }}
           CLAIM_DAY_LIMIT: ${{ vars.CLAIM_DAY_LIMIT }}
           CLAIM_IGNORE_REST: ${{ inputs.ignore_rest }}
           GH_TOKEN: ${{ github.token }}
-          CLAIM_BUSY_BUDGET_SEC: "1500"
+          CLAIM_BUSY_BUDGET_SEC: "19800"
+          CLAIM_BUDGET_MIN: "335"
         run: |
           set +e
           export NONCE="$(date +%s%3N)"
@@ -154,7 +155,7 @@ jobs:
             node claim.mjs 2>&1 | tee out.txt
             code=${PIPESTATUS[0]}
             if [ "$code" = "0" ]; then break; fi
-            if grep -q 'agent_daily_cap' out.txt; then break; fi
+            if grep -qE 'agent_daily_cap|ip_daily_budget' out.txt; then break; fi
             if grep -q 'CLAIM BUSY BUDGET SPENT' out.txt; then break; fi
             # right after a spend the faucet's indexer may not have seen it yet: wait a little and ask again (new nonce)
             if grep -q 'agent_spend_missing' out.txt && [ "$AUTO" = "true" ] && [ "$lag" -lt 4 ] && [ "$(date +%s)" -lt "$budget_end" ]; then
@@ -165,8 +166,8 @@ jobs:
               continue
             fi
             if grep -qE 'agent_spend_missing|report_to_operator' out.txt; then break; fi
-            if [ "$(date +%s)" -lt "$end" ] && grep -qE 'faucet /limits is not ready|^HTTP (429|503)|faucet_busy|signing_held|indexer_unavailable' out.txt; then
-              sleep 15
+            if [ "$(date +%s)" -lt "$end" ] && grep -qE 'faucet /limits is not ready|^HTTP (429|503)|faucet_busy|signing_held|indexer_unavailable|CLAIM PENDING' out.txt; then
+              sleep 120
               continue
             fi
             if grep -qE 'fetch failed|^HTTP 5|is not Testnet|does not match' out.txt; then
@@ -192,6 +193,13 @@ jobs:
             elif grep -qE 'agent_spend_missing|report_to_operator' out.txt; then
               gh issue create --title "Testnet claim stopped" --body "The faucet asked not to retry. Details: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID . It reopens by itself after a spend settles, or close this issue to try again."
             fi
+          fi
+          # chưa được vì faucet bận: tự gọi lượt mới nối tiếp
+          if [ "$SEND" = "true" ] && [ "$code" != "0" ] \
+             && grep -qE 'BUSY BUDGET SPENT|faucet_busy|faucet_rate_limited|CLAIM PENDING|^HTTP (429|503)' out.txt \
+             && ! grep -qE 'agent_daily_cap|ip_daily_budget|agent_spend_missing|report_to_operator' out.txt; then
+            sleep 120
+            gh workflow run claim.yml -f send=true -f auto=true
           fi
           exit 0
 
