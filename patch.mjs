@@ -225,3 +225,14 @@ patch("multi.mjs", [
   ['SKIP_HOST: host } });',
    'SKIP_HOST: host, HOME: process.cwd() + "/.flop-journal-b/home", MULTI_HUNT_SEC: "1800" } });'],
 ]);
+patch("multi.mjs", [
+  // 401 ngay sau khi mở: chờ rồi thử lại (tối đa 6 lần, mỗi lần cách 10 giây)
+  ['if (kind === "deadline" && deadlineHits < 2) {',
+   String.raw`if (/session\/info\D*401/.test(msg) && done === 0 && tries <= 6) { console.log("401 right after open, retry " + tries); await sleep(10000); continue; }
+        if (kind === "deadline" && deadlineHits < 2) {`],
+  // kiểm tra phí lại NGAY TRƯỚC khi mở, không chỉ lúc khởi động
+  ["if (++opens > MAX_OPENS)",
+   `const m = Number(BigInt((await api.query.transactionPayment.nextFeeMultiplier()).toString()) / 10n ** 15n) / 1000;
+        if (m > MAX_MULT) throw new Error("fee multiplier is above the ceiling; nothing sent");
+        if (++opens > MAX_OPENS)`],
+]);
