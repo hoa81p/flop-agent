@@ -38,7 +38,7 @@ patch("spend.mjs", [
   ["if (r === \"failed\" || r === \"pending\") {", "if (r === \"uneconomic\") continue;\n        if (r === \"failed\" || r === \"pending\") {"],
   // chế độ nhiều lượt: bỏ miner hay bị hoàn tiền / quá hạn (dưới 80% phiên được trả, hoặc hơn 2 lỗi trong 10 phiên gần nhất)
   ["const out = list.slice(0, 30).map(",
-   "const settles = list.filter((c) => Number(c.ratio || 0) >= 0.8 && (c.recent10Bad || 0) <= 2);\n    console.log(`settle filter: ${settles.length} of ${list.length} miner(s) kept`);\n    const out = (settles.length ? settles : list).slice(0, 150).map("],
+   "const settles = list.filter((c) => Number(c.ratio || 0) >= 0.8 && (c.recent10Bad || 0) <= 2);\n    console.log(`settle filter: ${settles.length} of ${list.length} miner(s) kept`);\n    const out = (settles.length ? settles : list).slice(0, 600).map("],
 ]);
 
 patch("multi.mjs", [
@@ -177,7 +177,7 @@ async function main() {`],
   ["main().then(() => process.exit(0))", "main().then(async () => { await childDone; process.exit(0); })"],
   // thêm miner từ các danh sách cộng đồng (chỉ lấy địa chỉ; miner vẫn được kiểm tra bằng chính bằng chứng của nó)
   ["const prefer = AUTO && !resumeOnly", String.raw`if (AUTO && !resumeOnly) {
-    const feeds = String(env.MINER_FEEDS || "https://flop-miner-doctor.vercel.app/api/v1/pick?limit=100 https://feed.chaindeai.org/api/pick?model=qwen/qwen3-14b").split(/\s+/).filter(Boolean);
+    const feeds = String(env.MINER_FEEDS || "https://flop-miner-doctor.vercel.app/api/v1/pick?limit=100 https://feed.chaindeai.org/api/pick?model=qwen/qwen3-14b https://flopmesh.com/miners.json https://flopmesh.com/live").split(/\s+/).filter(Boolean);
     const seen = new Set(targets.map((t) => hostOf(t.endpoint)));
     for (const url of feeds) {
       let added = 0;
@@ -204,6 +204,8 @@ async function main() {`],
   // chốt an toàn: ngừng gửi khi thêm một lượt nữa sẽ vượt mức channel chốt kịp trong 80% window
   ["saveCkpt({ stamp, host,",
    "let full = false;\n    try {\n      const ch = (await session.rt.channel(lastChannel)).channel;\n      const cap = ch.snapshotCap < ch.currentCap ? ch.snapshotCap : ch.currentCap;\n      full = done < TURNS && cap > 0n && gn > 0n && (sumGn + gn + cap - 1n) / cap > (ch.maxDuration * 80n) / 100n;\n    } catch {}\n    if (full) { stopWhy = \"finish: window full\"; console.log(`stopping at ${done} turns: one more could not be settled inside the window`); break; }\n    saveCkpt({ stamp, host,"],
+  // quét rộng: miner từng lỗi chỉ bị né 1 giờ thay vì 6 giờ
+  ["const BAD_HOURS = 6;", "const BAD_HOURS = 1;"],
 ]);
 
 // SDK chỉ chờ xác nhận 120 giây: nới lên 600 giây (không tìm thấy thì bỏ qua, không dừng job)
